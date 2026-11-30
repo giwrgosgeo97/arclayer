@@ -313,6 +313,69 @@ def sparse(area, pattern, w, density, angle, layer_index, z, kind="infill"):
     raise ValueError(f"Unknown infill pattern: {pattern}")
 
 
+def monotonic(area, spacing, angle_deg, kind):
+    """Solid fill one region at a time (like Orca's monotonic): the rows are split where the area splits (around a
+    hole, into the arms of a frame), each region is filled row after row back and forth, then the next region
+    nearest to where the last one ended. Without this, every row would cross the whole part, jumping over the
+    hole from one side to the other."""
+    if area.is_empty or spacing <= 0:
+        return []
+    rot = affinity.rotate(area, -angle_deg, origin=(0, 0))
+    minx, miny, maxx, maxy = rot.bounds
+    first = math.ceil(miny / spacing) * spacing
+    ys = np.arange(first, maxy, spacing)
+    if len(ys) == 0:
+        return []
+    cut = _clip(rot, MultiLineString([[(minx - 1, y), (maxx + 1, y)] for y in ys]))
+    rows = {}
+    for g in _lines(cut):
+        c = np.asarray(g.coords)
+        rows.setdefault(int(round(c[0, 1] / spacing)), []).append((float(c[:, 0].min()), float(c[:, 0].max()), c))
+    # regions: a row piece joins the region of the piece just below it when they overlap one to one
+    chains, open_ = [], []                     # open_: (chain index, x0, x1) of pieces in the previous row
+    last_row = None
+    for r in sorted(rows):
+        segs = sorted(rows[r], key=lambda t: t[0])
+        prev = open_ if last_row == r - 1 else []
+        tol = 0.5 * spacing
+        link_up = [[k for k, (_, a0, a1) in enumerate(prev) if s[0] < a1 + tol and s[1] > a0 - tol] for s in segs]
+        link_dn = [[i for i, ks in enumerate(link_up) if k in ks] for k in range(len(prev))]
+        new_open = []
+        for i, s in enumerate(segs):
+            ks = link_up[i]
+            if len(ks) == 1 and len(link_dn[ks[0]]) == 1:
+                ci = prev[ks[0]][0]
+            else:
+                chains.append([])
+                ci = len(chains) - 1
+            chains[ci].append(s[2])
+            new_open.append((ci, s[0], s[1]))
+        open_, last_row = new_open, r
+    a = math.radians(angle_deg)
+    R = np.array([[math.cos(a), math.sin(a)], [-math.sin(a), math.cos(a)]])
+    regions = []
+    for ch in chains:
+        pts = []
+        for k, c in enumerate(ch):
+            fwd = c if c[-1, 0] >= c[0, 0] else c[::-1]
+            pts.append((fwd if k % 2 == 0 else fwd[::-1]) @ R)
+        regions.append(pts)
+    # regions in order: start at the first one, then always the nearest start (or end, run backwards)
+    out, pos, left = [], None, list(range(len(regions)))
+    while left:
+        if pos is None:
+            j, rev = left[0], False
+        else:
+            d = [(min(np.hypot(*(regions[i][0][0] - pos)), np.hypot(*(regions[i][-1][-1] - pos))), i) for i in left]
+            j = min(d)[1]
+            rev = np.hypot(*(regions[j][-1][-1] - pos)) < np.hypot(*(regions[j][0][0] - pos))
+        left.remove(j)
+        seq = [p[::-1] for p in reversed(regions[j])] if rev else regions[j]
+        out += [P(kind, p, False) for p in seq]
+        pos = seq[-1][-1]
+    return out
+
+
 def zigzag(paths, area, spacing):
     """Join each line to the next one in the row order with a short link along the edge, when the link stays
     inside the area: one continuous zig-zag instead of a stop and a start at the end of every line
@@ -342,13 +405,13 @@ def surface(area, pattern, spacing, angle, layer_index, kind):
         return [], False
     if kind != "top_surface" and pattern in ("monotonic", "monotonicline", "rectilinear", "alignedrectilinear"):
         alt = angle if layer_index % 2 == 0 or pattern == "alignedrectilinear" else angle + 90
-        return zigzag(hatch(area, spacing, alt, kind), area, spacing), pattern.startswith("monotonic")
+        if pattern.startswith("monotonic"):
+            return zigzag(monotonic(area, spacing, alt, kind), area, spacing), True
+        return zigzag(hatch(area, spacing, alt, kind), area, spacing), False
     alt = angle if layer_index % 2 == 0 else angle + 90
-    if pattern == "monotonic":
-        return hatch(area, spacing, alt, kind), True
-    if pattern == "monotonicline":
-        # rows in order, back and forth (not all one way: that travels back across the part before every line)
-        return hatch(area, spacing, alt, kind), True
+    if pattern in ("monotonic", "monotonicline"):
+        # one region at a time, rows in order, back and forth
+        return monotonic(area, spacing, alt, kind), True
     if pattern == "rectilinear":
         return hatch(area, spacing, alt, kind), False
     if pattern == "alignedrectilinear":

@@ -880,6 +880,23 @@ def run_slice(req):
             if not (can_retry and coll["hits"]):
                 break
             again(surface, cur)
+        if cal is None and s.mode == "conical" and abs(s.cone_angle) > 0.5 and S.mesh is not None:
+            # flat tops in conical mode: cones cut a flat top into slivers from many layers, so it comes out rough
+            try:
+                Mp = placement_matrix(S.mesh, s, placement)
+                n = S.mesh.face_normals @ Mp[:3, :3].T
+                n /= np.linalg.norm(n, axis=1, keepdims=True) + 1e-12
+                zc = (S.mesh.triangles_center @ Mp[:3, :3].T)[:, 2] + Mp[2, 3]
+                flat = (n[:, 2] > 0.995) & (zc > 1.0)
+                area = float(S.mesh.area_faces[flat].sum()) * float(np.linalg.det(Mp[:3, :3])) ** (2 / 3)
+                if area > 100:
+                    seq_warn.append({"kind": "flat_top", "text": f"The model has flat tops ({area:.0f} mm²). Conical "
+                                     "layers cut a flat top into slivers from many layers, so it comes out rough. "
+                                     "Use Mode: Follow the top surface (Process → Non-planar) unless you need the "
+                                     "cone for overhangs."})
+                    _job_log("WARNING: " + seq_warn[-1]["text"])
+            except Exception as e:
+                print("flat top check:", e)
         coll["sequence"] = seq_warn                      # print by object: objects too close / too tall
         coll["order"] = order
         coll["angle_requested"] = requested
