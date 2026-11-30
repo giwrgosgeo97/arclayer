@@ -147,6 +147,11 @@ SCHEMA = {
                 F("layer_change_gcode", "Layer change G-code", "code",
                   tip="Placeholders: {layer_num} {layer_z} {max_layer_z}"),
             ]},
+            {"name": "Start", "fields": [
+                F("second_prime_line", "Second prime line (A1 / A1 mini)", "checkbox",
+                  tip="After the printer's own purge line at the front of the plate, draw a second one next to it, "
+                      "so the nozzle is full and flowing evenly when the print starts."),
+            ]},
             {"name": "Bambu template (Bambu printers: needed to print over the network)", "fields": [
                 F("template_3mf", "Template .gcode.3mf", "file", extra=True,
                   tip="A plate sliced for this printer in Bambu Studio or Orca (File > Export > Export plate sliced file). "
@@ -180,6 +185,9 @@ SCHEMA = {
                   tip="OctoPrint: Settings > API. Klipper: usually none. PrusaLink on older firmware."),
                 F("host_password", "PrusaLink password", "password", extra=True,
                   tip="Prusa printer screen: Settings > Network > PrusaLink (user name: maker)."),
+                F("web_url", "Web page (Fluidd / Mainsail / OctoPrint)", "text", extra=True,
+                  tip="Shown in its own tab in ArcLayer. Leave empty to use the printer address (Klipper: without "
+                      "Moonraker's port 7125). Creality K1 / K2: usually http://<address>:4408"),
             ]},
             {"name": "Bambu LAN connection", "fields": [
                 F("ip", "Printer IP address", "text", extra=True, tip="Printer screen: Settings > Network."),
@@ -304,7 +312,10 @@ SCHEMA = {
             ]},
             {"name": "Seam", "fields": [
                 F("seam_position", "Seam position", "select",
-                  options=[("aligned", "Aligned"), ("nearest", "Nearest"), ("back", "Back"), ("random", "Random")]),
+                  options=[("hidden", "Hidden (inside corners, else the back)"), ("aligned", "Aligned"), ("nearest", "Nearest"),
+                           ("back", "Back"), ("random", "Random")],
+                  tip="Hidden: the seam goes into an inside corner, where the plastic around it hides it, else into a "
+                      "sharp corner, else at the back of round parts, lined up layer after layer."),
                 F("seam_gap", "Seam gap", unit="% of nozzle", min=0, max=100, step=1, adv=True,
                   tip="Loops stop this short of where they started, so the seam doesn't bulge."),
             ]},
@@ -456,7 +467,7 @@ SCHEMA = {
         {"tab": "Non-planar", "groups": [
             {"name": "Curved layers", "fields": [
                 F("mode", "Mode", "select",
-                  options=[("conical", "Conical (overhangs)"), ("surface", "Follow the top surface (wavy / curved tops)")],
+                  options=[("surface", "Follow the top surface (wavy / curved tops)"), ("conical", "Conical (overhangs)")],
                   tip="Conical: every layer is a cone, so outward (or inward) overhangs print without support. "
                       "Follow the top surface: the lower layers are flat and the top layers bend to the shape of the "
                       "model's top, so wavy rims, domes and sculpted tops print as smooth curved lines, not steps."),
@@ -951,6 +962,36 @@ def _sibling_connection(name, data):
     return {}
 
 
+DEFAULTS_REV = 1   # 0.8.7: "Follow the top surface" and hidden seams are the defaults
+
+
+def _new_defaults(factory):
+    """Built-in process presets you never changed get the newer defaults (0.8.7: Follow the top surface and the
+    Hidden seam). One you changed anything in is left exactly as it is."""
+    new = {"mode": "surface", "seam_position": "hidden"}
+    old = {"mode": "conical", "seam_position": "aligned"}
+    skip = {"preset_version", "speed_rev", "defaults_rev", *new}
+    for name, fac in factory.items():
+        p = os.path.join(ROOT, "process", _safe(name) + ".json")
+        if not os.path.exists(p):
+            continue
+        try:
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if data.get("defaults_rev", 0) >= DEFAULTS_REV:
+            continue
+        untouched = (all(data.get(k) == v for k, v in old.items())
+                     and all(k not in data or _same(data[k], v) for k, v in fac.items() if k not in skip))
+        # (a setting missing from the file was added after it was made: it already uses the factory value)
+        if untouched:
+            data.update(new)
+        data["defaults_rev"] = DEFAULTS_REV
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+
+
 def _speed_up_builtins():
     """Built-in process presets still on an older set of factory speeds get the current ones
     (0.7.16: Bambu's speeds; 0.7.20: 20% calmer). A preset whose speeds you changed is left exactly as it is."""
@@ -990,7 +1031,9 @@ def _ensure_defaults():
     os.makedirs(os.path.join(ROOT, "process"), exist_ok=True)
     _retire_renamed()
     _speed_up_builtins()
-    for cat, presets in _defaults().items():
+    defaults = _defaults()
+    _new_defaults(defaults["process"])
+    for cat, presets in defaults.items():
         d = os.path.join(ROOT, cat)
         os.makedirs(d, exist_ok=True)
         for name, data in presets.items():
@@ -1069,7 +1112,7 @@ def save(cat, name, data):
     return _safe(name)
 
 
-KEEP_ON_RESET = ("ip", "serial", "access_code", "template_3mf", "host_type", "host", "api_key", "host_password")   # the user's own printer details
+KEEP_ON_RESET = ("ip", "serial", "access_code", "template_3mf", "host_type", "host", "api_key", "host_password", "web_url")   # the user's own printer details
 
 
 def reset(cat, name):

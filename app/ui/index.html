@@ -18,6 +18,7 @@
     <button data-view="prepare" class="active">Prepare</button>
     <button data-view="preview">Preview</button>
     <button data-view="device">Device</button>
+    <button data-view="web" id="tab-web" class="hidden">Fluidd / Mainsail</button>
   </nav>
   <div class="top-actions">
     <button id="help-fab" class="help-fab" title="Ask the ArcLayer helper: settings, calibrations, problems">💬 Help</button>
@@ -27,6 +28,7 @@
       <button id="btn-print" class="primary" disabled>Print plate</button>
       <button id="btn-export" disabled>Export</button>
     </div>
+    <button id="btn-queue" disabled>＋ Queue</button>
   </div>
 </header>
 
@@ -41,6 +43,8 @@
       <select id="printer-select"></select>
       <label class="plate-row" title="The build plate on the printer: sets the bed temperature and the printer's plate check">
         <span>Plate</span><select id="plate-select"></select></label>
+      <div class="plate-row hidden" id="nozzle-row" title="Switch to the same printer with another nozzle: the printer and process presets change together">
+        <span>Nozzle</span><span class="nozzle-btns" id="nozzle-btns"></span><span class="muted small">mm</span></div>
     </section>
 
     <section class="card">
@@ -88,8 +92,10 @@
       <label>Rotate <input id="obj-rot" type="number" step="15" value="0"> °</label>
       <button id="btn-center" title="Centre on the plate">⌖ Center</button>
       <button id="btn-arrange" title="Arrange (A): spread the parts over the plate. Printing by object, they get the toolhead clearance between them">⊞ Arrange</button>
-      <button id="btn-remove" title="Remove the model">✕</button>
-      <input id="file-model" type="file" accept=".stl,.obj,.3mf,.ply" hidden>
+      <button id="btn-copy" title="Copy (Ctrl+C, Ctrl+V): a copy of the selected object (nothing selected: of everything on the plate)">⧉ Copy</button>
+      <button id="btn-fill" title="Fill the plate with copies of the selected object (nothing selected: of everything on the plate)">▦ Fill plate</button>
+      <button id="btn-remove" title="Remove the selected object (Delete); nothing selected: everything">✕</button>
+      <input id="file-model" type="file" accept=".stl,.obj,.3mf,.ply" multiple hidden>
     </div>
     <div id="gizmo-bar" class="overlay gizmo-bar view-prepare">
       <button data-tool="move" title="Move (M): drag the arrows on the plate">
@@ -153,6 +159,13 @@
     <div id="calib-panel" class="overlay calib-panel hidden"></div>
     <div id="preview-empty" class="overlay hint view-preview"><div class="big">Nothing sliced yet</div><div>Press <b>Slice plate</b></div></div>
 
+    <!-- the printer's own web page (Klipper / OctoPrint / PrusaLink) -->
+    <div id="web-view" class="view-web">
+      <div class="web-bar"><span class="muted small" id="web-url"></span><span class="grow"></span>
+        <button class="sm" id="web-reload" title="Load the page again">⟳ Reload</button>
+        <button class="sm" id="web-open" title="Open it in your web browser instead">Open in browser</button></div>
+      <iframe id="web-frame" title="Printer web page" referrerpolicy="no-referrer"></iframe>
+    </div>
     <!-- Device view -->
     <div id="device-view" class="view-device">
       <div class="device-card">
@@ -256,6 +269,7 @@
           <div class="runout">
             <label class="muted small" for="runout-mode">When a spool runs out</label>
             <select id="runout-mode">
+              <option value="chain">Auto refill, then my slot order, then pause</option>
               <option value="pause">Pause and wait for me</option>
               <option value="printer">Printer's auto refill (same filament, printer picks the slot)</option>
               <option value="order">Switch slots in my order</option>
@@ -446,6 +460,7 @@
   <div class="ask-box">
     <div class="ask-title" id="ask-title"></div>
     <div class="ask-text" id="ask-text"></div>
+    <input id="ask-input" class="ask-input hidden" type="text" spellcheck="false">
     <div class="ask-btns" id="ask-btns"></div>
   </div>
 </div>

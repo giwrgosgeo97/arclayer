@@ -214,7 +214,7 @@ def thumbnail(preview, preview_tools, colors, size=256):
             if len(p) >= 2:
                 segs.append(p)
                 cols.append(t)
-    img = np.zeros((size, size, 4), np.uint8)       # transparent background, like Bambu Studio's pictures
+    img = np.zeros((size, size, 4), np.uint8)
     if not segs:
         return _png(img)
     allp = np.vstack(segs)
@@ -231,6 +231,13 @@ def thumbnail(preview, preview_tools, colors, size=256):
     for c in colors:
         h = (c or "#808080").lstrip("#")[:6].ljust(6, "8")
         rgb.append(np.array([int(h[i:i + 2], 16) for i in (0, 2, 4)], float))
+    # background that the model stands out on: light behind a dark model, dark behind a light one
+    # (the printer screens are dark, so a black part on a clear picture can't be seen)
+    used = np.bincount(np.asarray(cols, int), weights=[len(s) for s in segs], minlength=len(rgb) or 1)
+    luma = [0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] for c in rgb] or [128.0]
+    avg = float(np.dot(used[:len(luma)], luma) / max(used[:len(luma)].sum(), 1e-9))
+    img[:, :, :3] = 235 if avg < 110 else 38
+    img[:, :, 3] = 255
     order = np.argsort([s[:, 2].mean() + s[:, 1].mean() * -0.01 for s in segs])   # back and low first
     for i in order:
         p, t = segs[i], cols[i]

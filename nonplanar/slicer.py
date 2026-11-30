@@ -390,7 +390,9 @@ class Seamer:
         pts = ring[:-1]
         if self.mode == "nearest" or len(pts) < 3:
             return None
-        if self.mode == "random":
+        if self.mode == "hidden":
+            k = self._hidden(pts)
+        elif self.mode == "random":
             k = int(self.rng.integers(len(pts)))
         elif self.mode == "back":
             k = int(np.argmax(pts[:, 1] - 1e-3 * np.abs(pts[:, 0] - pts[:, 0].mean())))
@@ -407,6 +409,29 @@ class Seamer:
             k = int(np.argmin(d - 3.0 * sharp))
         self.cur.append(pts[k].copy())
         return k
+
+    def _hidden(self, pts):
+        """Where a seam shows least: an inside corner (the plastic around it hides the start), else a sharp
+        outside corner, else the back of the part; kept in line with the seam of the layer below.
+        Wall loops run with the plastic on their left (see _walls), so a right turn is an inside corner."""
+        a, b = pts - np.roll(pts, 1, axis=0), np.roll(pts, -1, axis=0) - pts
+        la, lb = np.linalg.norm(a, axis=1), np.linalg.norm(b, axis=1)
+        cos = np.einsum("ij,ij->i", a, b) / (la * lb + 1e-9)               # 1 = straight on
+        turn = np.clip((1 - cos) / 1.5, 0, 1)                                # 0 = straight, 1 = very sharp
+        right = (a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]) < 0
+        # a corner made of short pieces (a curve) isn't a corner: need some length on both sides
+        real = np.minimum(la, lb) > 0.4
+        inside = right & real & (turn > 0.15)
+        outside = ~right & real & (turn > 0.3)
+        cand = np.flatnonzero(inside) if inside.any() else np.flatnonzero(outside) if outside.any() else np.arange(len(pts))
+        span = max(float(np.ptp(pts[:, 0])), float(np.ptp(pts[:, 1])), 1.0)
+        back = (pts[cand, 1].max() - pts[cand, 1]) / span
+        if self.prev:                                                        # stay in line with the layer below
+            prev = np.asarray(self.prev)
+            d = np.min(np.linalg.norm(pts[cand, None] - prev[None], axis=2), axis=1) / span
+        else:
+            d = back
+        return int(cand[np.argmin(d + 0.1 * back - 0.05 * turn[cand])])
 
 
 def order_paths(paths, start, seamer=None, keep_order=False):
@@ -488,6 +513,7 @@ def island_walls(island, s, n_walls, widths, h, top_exposed):
             break
         ring_paths = []
         for poly in _polys(g):
+            poly = shapely.geometry.polygon.orient(poly, 1.0)     # plastic on the left of every loop (hidden seams)
             for ring in [poly.exterior, *poly.interiors]:
                 pts = np.asarray(ring.coords)
                 if len(pts) >= 4:

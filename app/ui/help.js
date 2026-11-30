@@ -128,6 +128,44 @@ export const HELP = [
       finished object. Parts that touch stay together (a multi-colour model stays in one piece), and each group is set
       down on the plate. The objects keep the rotation and scale of the model. If they don't fit, nothing is moved.`,
     go: [['Arrange now', 'arrange'], ['Print sequence setting', 'sequence']] },
+  { id: 'several', t: 'Several models on one plate, copy / paste, fill the plate',
+    q: 'several multiple many models stl add second another drag drop copy paste duplicate clone fill plate bed delete remove one object',
+    a: `Drop more models on the plate (or <b>Import</b>): with a model already there, the new one is <b>added</b> next to it
+      and the plate is arranged. Select an object (click it, or in the Objects list) and press <b>Ctrl+C</b> then
+      <b>Ctrl+V</b> (or ⧉ Copy) for a copy. <b>▦ Fill plate</b> adds as many copies of the selected object as fit (nothing
+      selected: of everything on the plate). <b>Delete</b> (or ✕) removes the selected object only.`,
+    go: [['Arrange now', 'arrange']] },
+  { id: 'queue', t: 'Print several plates one after another (plate queue)',
+    q: 'plates several plate queue second plate next plate batch print in a row merge plates pause remove print continue',
+    a: `Slice a plate and press <b>＋ Queue</b> (next to Export): it is kept. Load the next plate, slice it, and
+      <b>Print</b>: one file prints the queued plates first, then this one. After each plate the printer pauses: take
+      the print off, put the plate back and press <b>Resume</b> on the printer (Klipper: RESUME; Marlin: the knob).
+      Click the queue button to see the list or take a plate out.` },
+  { id: 'nozzle', t: 'Change the nozzle size (0.2 / 0.4 / 0.6 / 0.8)',
+    q: 'nozzle size change 0.2 0.4 0.6 0.8 swap nozzle different diameter',
+    a: `Under the plate on the left, the <b>Nozzle</b> buttons switch to the same printer with that nozzle: the printer
+      preset and the process (same quality, e.g. Standard) change together, and your connection details come along.` },
+  { id: 'builtin', t: 'Why does Save ask for a new name?',
+    q: 'save preset name built in builtin standard preset changed overwrite my own preset save as copy',
+    a: `Built-in presets always stay as they came, so you can go back to them. Saving changes to one makes <b>your own
+      preset</b> with the name you choose (it appears under your presets). Your own presets save as they are.
+      Printer connection details (IP, serial, access code, address) are the exception: they save into any preset.` },
+  { id: 'runout', t: 'What happens when a spool runs out?',
+    q: 'runout run out spool empty filament end refill auto refill backup switch slot order pause',
+    a: `Device → <b>When a spool runs out</b>. The default: first the printer's own <b>auto refill</b> (another slot with
+      the same filament); if it has none, ArcLayer switches to the next slot in <b>your order</b> and resumes; if none is
+      left, the printer pauses for you. Keep ArcLayer open for the second step (it can be minimised).` },
+  { id: 'seam', t: 'Hide the seam',
+    q: 'seam zit line visible start stop blob hide invisible corner',
+    a: `Process → Quality → <b>Seam position: Hidden</b> (the default) puts the seam in an inside corner, where the plastic
+      around it hides it, else in a sharp corner, else at the back of round parts, lined up layer after layer. A loop
+      always starts and ends somewhere; on a smooth round part the back is the least visible place.` },
+  { id: 'fluidd', t: 'Fluidd / Mainsail / OctoPrint inside ArcLayer',
+    q: 'fluidd mainsail octoprint klipper web page web interface tab moonraker cr10 creality',
+    a: `For a Klipper, OctoPrint or PrusaLink printer with its address under Printer settings → Connection, a tab with
+      the printer's own web page appears next to Device. If it stays empty, set <i>Web page</i> in the same place
+      (Creality K1 / K2: usually http://&lt;address&gt;:4408).`,
+    go: [['Connection settings', 'connection']] },
   { id: 'report', t: 'Report a problem / a bug',
     q: 'bug report problem crash broken error wrong not working issue feedback send developer contact',
     a: `File → <b>Report a problem…</b>: write what happened. ArcLayer makes a small .zip (what you wrote, the app log,

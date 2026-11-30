@@ -6,6 +6,7 @@ lines land on top of the ones below them, layer after layer.
 import math
 
 import numpy as np
+import shapely
 from shapely.geometry import MultiLineString, LineString, Polygon
 from shapely import affinity
 
@@ -312,10 +313,36 @@ def sparse(area, pattern, w, density, angle, layer_index, z, kind="infill"):
     raise ValueError(f"Unknown infill pattern: {pattern}")
 
 
+def zigzag(paths, area, spacing):
+    """Join each line to the next one in the row order with a short link along the edge, when the link stays
+    inside the area: one continuous zig-zag instead of a stop and a start at the end of every line
+    (Orca's rectilinear does this). Lines that can't be joined stay as they are."""
+    if len(paths) < 2:
+        return paths
+    inside = area.buffer(0.25 * spacing)
+    shapely.prepare(inside)
+    out, cur = [], [np.asarray(paths[0].pts)]
+    for p in paths[1:]:
+        q = np.asarray(p.pts)
+        a, b = cur[-1][-1], q[0]
+        d = float(np.hypot(*(b - a)))
+        if d <= 2.2 * spacing and shapely.contains(inside, shapely.linestrings([a, b])):
+            cur.append(q)
+        else:
+            out.append(P(paths[0].kind, np.vstack(cur), False))
+            cur = [q]
+    out.append(P(paths[0].kind, np.vstack(cur), False))
+    return out
+
+
 def surface(area, pattern, spacing, angle, layer_index, kind):
-    """Solid fill. Returns (paths, keep_order): monotonic patterns must print in row order."""
+    """Solid fill. Returns (paths, keep_order): monotonic patterns must print in row order.
+    Bottom and internal solid fill is joined into zig-zags; top surfaces keep separate lines (smoother look)."""
     if area.is_empty:
         return [], False
+    if kind != "top_surface" and pattern in ("monotonic", "monotonicline", "rectilinear", "alignedrectilinear"):
+        alt = angle if layer_index % 2 == 0 or pattern == "alignedrectilinear" else angle + 90
+        return zigzag(hatch(area, spacing, alt, kind), area, spacing), pattern.startswith("monotonic")
     alt = angle if layer_index % 2 == 0 else angle + 90
     if pattern == "monotonic":
         return hatch(area, spacing, alt, kind), True

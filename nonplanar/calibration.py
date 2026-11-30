@@ -56,6 +56,39 @@ TESTS = [
      "presets": [{"label": "Coarse", "values": {"start": -15, "end": 15, "step": 5}},
                  {"label": "Fine", "values": {"start": -6, "end": 6, "step": 2}}],
      "result": {"cat": "process", "key": "first_layer_flow_ratio", "label": "First layer flow ratio", "mode": "flow"}},
+    {"id": "z_offset", "group": "Filament", "name": "First layer: Z offset (squish)",
+     "about": "One-layer squares, each printed with the nozzle a little lower (−) or higher (+) than now, the "
+              "change cut into it. Shows how much squish your first layer needs. For printers with a Z offset you "
+              "set yourself (Klipper, Marlin, Prusa). Bambu printers measure it themselves.",
+     "read": "Pick the square that is smooth and closed with flat lines that touch: too high (+ side) leaves round "
+             "lines with gaps, too low (− side) leaves ridges, a rough or see-through surface and scraping.",
+     "params": [_p("start", "From", "mm", 0.01, 2), _p("end", "To", "mm", 0.01, 2), _p("step", "Step", "mm", 0.01, 2)],
+     "presets": [{"label": "Coarse", "values": {"start": -0.1, "end": 0.1, "step": 0.05}},
+                 {"label": "Fine", "values": {"start": -0.04, "end": 0.04, "step": 0.02}}],
+     "result": {"cat": "printer", "key": None, "label": "Z offset change", "mode": "info",
+                "how": "Change the printer's own Z offset by this amount (− = nozzle closer to the bed). "
+                       "Klipper (Fluidd / Mainsail): the Z offset arrows on the dashboard, then Save (or "
+                       "SET_GCODE_OFFSET Z_ADJUST=<value> MOVE=1, then Z_OFFSET_APPLY_PROBE and SAVE_CONFIG). "
+                       "Marlin: M851 Z<new offset> then M500. Prusa: Calibration → First layer."}},
+    {"id": "top_speed", "group": "Filament", "name": "Top surface speed",
+     "about": "Blocks whose top surface (only) is printed at a different speed, written in front of each. "
+              "For tops whose lines don't stick to each other or look rough.",
+     "read": "Look at the tops at a low angle: pick the fastest one whose lines are closed, smooth and stuck to "
+             "each other (too fast leaves gaps or lines that lift). Sets the process's top surface speed.",
+     "params": [_p("start", "From", "mm/s", 5), _p("end", "To", "mm/s", 5), _p("step", "Step", "mm/s", 5)],
+     "presets": [{"label": "Normal", "values": {"start": 30, "end": 150, "step": 30}},
+                 {"label": "Slow printers", "values": {"start": 20, "end": 80, "step": 15}}],
+     "result": {"cat": "process", "key": "top_surface_speed", "label": "Top surface speed"}},
+    {"id": "flush", "group": "Filament", "name": "Purge (flush) amount: 2 colours",
+     "about": "Needs two filaments of very different colours (best: dark in slot 1, light in slot 2). A block in "
+              "colour 1 with bands of colour 2, each band switched to with less or more purging (the flushing "
+              "multiplier, embossed on its side). Between the bands, colour 1 comes back with plenty of purging.",
+     "read": "Look at the bottom of each colour-2 band (the number is on its side): pick the lowest number whose band "
+             "starts clean, with no streaks of colour 1. Sets the process's flushing volume multiplier.",
+     "params": [_p("start", "From", "×", 0.05, 2), _p("end", "To", "×", 0.05, 2), _p("step", "Step", "×", 0.05, 2)],
+     "presets": [{"label": "Wide", "values": {"start": 0.3, "end": 1.5, "step": 0.2}},
+                 {"label": "Fine", "values": {"start": 0.4, "end": 1.0, "step": 0.1}}],
+     "result": {"cat": "process", "key": "flush_multiplier", "label": "Flushing volume multiplier"}},
     {"id": "top_flow", "group": "Filament", "name": "Top surface flow",
      "about": "Blocks whose top surface (only) is printed with more or less flow, the change written in front of "
               "each. Run it after the Flow rate test: it fine-tunes how full and smooth the top looks.",
@@ -153,6 +186,12 @@ def defaults(test_id, filament_type="PLA", nozzle=0.4):
         return {"start": -15, "end": 15, "step": 5}
     if test_id == "top_flow":
         return {"start": -10, "end": 10, "step": 5}
+    if test_id == "flush":
+        return {"start": 0.3, "end": 1.5, "step": 0.2}
+    if test_id == "z_offset":
+        return {"start": -0.1, "end": 0.1, "step": 0.05}
+    if test_id == "top_speed":
+        return {"start": 30, "end": 150, "step": 30}
     if test_id == "ironing":
         return {"start": 5, "end": 25, "step": 5}
     if test_id in ("pa_line", "pa_pattern"):
@@ -316,6 +355,9 @@ class Calib:
         self.direct = None           # function(s) -> list of Layer (PA line / pattern)
         self.flat = True             # printed with flat layers (all but the non-planar test)
         self.region_kinds = None     # line types the per-block flow applies to (None = all)
+        self.region_mode = "flow"    # what the block's number changes: "flow", "speed" (mm/s) or "z" (mm, first layer)
+        self.color_changes = []      # [(height, slot)] filament changes by height (purge test)
+        self.flush_bands = []        # [(z0, z1, flushing multiplier)] for the changes in that height band
         self._M = np.eye(4)
         self._placed = []
         self._last = None
@@ -348,6 +390,14 @@ class Calib:
     # -- hooks used by write_gcode
     def layer_start(self, n, zp, thickness, w):
         """G-code lines at the start of a layer; may also change the writer's settings."""
+        if self.band == "flush":                     # the purge of a change in this band (every filament)
+            zmid = zp - thickness / 2
+            m = next((m for z0, z1, m in self.flush_bands if z0 <= zmid < z1), None)
+            if m is not None and abs(w.ts[0].flush_multiplier - m) > 1e-9:
+                for ts in w.ts:
+                    ts.flush_multiplier = float(m)
+                return [f"; calibration: flushing multiplier {fmt(m)}"]
+            return []
         if self.band is None:
             return []
         zmid = zp - thickness / 2
@@ -363,9 +413,29 @@ class Calib:
         if self.band == "retract":
             w.s.retract_length = float(v)
             return [f"; calibration: retraction {v:.2f} mm"]
+        if self.band == "flush":
+            return []
         return [f"; calibration: {st['label']}"]
 
+    def _region(self, p):
+        if not self._placed or (self.region_kinds and p.kind not in self.region_kinds):
+            return None
+        c = Point(np.asarray(p.pts, float).mean(0))
+        for poly, v in self._placed:
+            if poly.contains(c):
+                return v
+        return None
+
+    def zshift(self, p, n):
+        """Z offset test: how much higher (+) or lower (−) this first-layer path is printed."""
+        if self.region_mode != "z" or n != 0:
+            return 0.0
+        return float(self._region(p) or 0.0)
+
     def speed(self, p, zp, thickness, sp, n):
+        if self.region_mode == "speed":
+            v = self._region(p)
+            return float(v) if v else sp
         if self.band not in ("speed", "mvs") or n == 0:
             return sp
         st = self._step_at(max(zp - thickness / 2, self.band_from))
@@ -377,13 +447,10 @@ class Calib:
         return float(st["value"]) / max(area, 1e-6)
 
     def flow(self, p):
-        if not self._placed or (self.region_kinds and p.kind not in self.region_kinds):
+        if self.region_mode != "flow":
             return 1.0
-        c = Point(np.asarray(p.pts, float).mean(0))
-        for poly, mult in self._placed:
-            if poly.contains(c):
-                return mult
-        return 1.0
+        v = self._region(p)
+        return 1.0 if v is None else v
 
     def summary(self):
         zs = [m.bounds[1][2] for _, m in self.parts] if self.parts else [0]
@@ -500,6 +567,66 @@ def _build_first_layer(c, p, nz, stroke, lh):
     _flat(c, ["One layer only: the first-layer settings (height, speed, temperature) are what is tested",
               "Each square's flow is the current first layer flow × (100 + its number) %"],
           first_layer_height=h, skirt_loops=1, bottom_surface_pattern="monotonic")
+
+
+def _build_z_offset(c, p, nz, stroke, lh):
+    mods = [m for m in values(p)]
+    h = round(nz / 2, 2)
+    if min(mods) <= -h + 0.02:
+        raise ValueError(f"The lowest change must be above −{h - 0.02:.2f} mm (the first layer is {h} mm)")
+    size, gap = 30.0, 5.0
+    cols = min(len(mods), 3 if len(mods) <= 9 else 4)
+    for k, m in enumerate(mods):
+        r, col = divmod(k, cols)
+        x0, y0 = col * (size + gap), -r * (size + gap)
+        blk = box(x0, y0, x0 + size, y0 + size)
+        text = ("+" if m > 0 else "") + fmt(m)
+        lab, wdt = text_shape(text.replace("0.", "."), 9.0, max(stroke, 1.2))
+        lab = affinity.translate(lab, x0 + (size - wdt) / 2, y0 + 3.0)
+        c.parts.append((f"{text} mm", prism(blk.difference(lab), "z", 0, h)))
+        c.regions.append((blk.buffer(0.5), float(m)))
+        c.steps.append({"label": f"{text} mm", "value": float(m), "z0": 0, "z1": h})
+    c.region_mode = "z"
+    _flat(c, ["One layer only, printed at your first layer height, speed and temperature",
+              "Each square is printed that much higher (+) or lower (−) with the same amount of plastic, "
+              "like changing the printer's Z offset"],
+          first_layer_height=h, skirt_loops=1, bottom_surface_pattern="monotonic")
+
+
+def _build_top_speed(c, p, nz, stroke, lh):
+    mods = values(p)
+    if min(mods) <= 0:
+        raise ValueError("Speeds must be more than 0 mm/s")
+    h = round(max(2.6, 10 * lh), 2)
+    _tab_blocks(c, [(fmt(m), float(m), {"label": f"{fmt(m)} mm/s", "value": float(m)}) for m in mods], h, lh, stroke)
+    c.region_kinds = ("top_surface",)
+    c.region_mode = "speed"
+    _flat(c, ["Only the top surface's speed changes; walls and infill print as usual",
+              "4 top layers, monotonic line top surface"],
+          top_layers=4, bottom_layers=3, top_surface_pattern="monotonicline")
+
+
+def _build_flush(c, p, nz, stroke, lh):
+    mults = values(p)
+    if min(mults) <= 0:
+        raise ValueError("The multipliers must be more than 0")
+    W, D, base, band, gap = 30.0, 20.0, 2.0, 5.0, 1.6        # colour-2 bands 5 mm, colour-1 spacers 1.6 mm
+    z = base
+    c.flush_bands.append((0.0, base, 1.5))
+    for m in mults:
+        c.color_changes += [(z, 1), (z + band, 0)]
+        c.flush_bands += [(z, z + band, float(m)), (z + band, z + band + gap, 1.5)]
+        lab, wdt = text_shape(fmt(m), 4.0, max(stroke, 0.9))
+        lab = affinity.translate(lab, (D - wdt) / 2, z + 0.5)
+        c.parts.append((f"label {fmt(m)}", prism(lab, "x", W, W + 0.6)))
+        c.steps.append({"label": f"× {fmt(m)}", "value": float(m), "z0": z, "z1": z + band})
+        z += band + gap
+    c.parts.insert(0, ("Block", _box(0, 0, 0, W, D, z)))
+    c.band = "flush"
+    _flat(c, ["Filament 1 for the block, filament 2 for the numbered bands",
+              "Each change to filament 2 purges the colour-based amount × the band's number; changes back to "
+              "filament 1 purge × 1.5", "Bambu printers purge into the chute; others into the prime tower"],
+          wall_count=2, infill_density=0.15, top_layers=3, bottom_layers=3)
 
 
 def _build_top_flow(c, p, nz, stroke, lh):

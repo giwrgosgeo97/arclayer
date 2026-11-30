@@ -40,6 +40,7 @@ class Settings:
     min_layer_height: float = 0.07
     max_layer_height: float = 0.0          # 0 = 75% of the nozzle
     # machine limits (written to the G-code only when emit_machine_limits is on)
+    second_prime_line: bool = True         # A1 / A1 mini: a second purge line next to the printer's own
     emit_machine_limits: bool = False
     machine_max_speed_x: float = 500
     machine_max_speed_y: float = 500
@@ -107,7 +108,7 @@ class Settings:
     overhang_fan_threshold: float = 0.25   # overhang fraction of the line width that triggers it
 
     # --- non-planar transform ---
-    mode: str = "conical"
+    mode: str = "surface"                  # surface (follow the top) | conical
     cone_angle: float = 15.0               # + outward overhangs, - inward overhangs
     cone_center: tuple = None              # (x, y) on the bed; None = centre of the part
     ramp_height: float = None              # mm from flat to conical; None = auto
@@ -129,7 +130,7 @@ class Settings:
     sparse_infill_line_width: float = 0.45
     support_line_width: float = 0.42
     # seam
-    seam_position: str = "aligned"         # aligned | nearest | back | random
+    seam_position: str = "hidden"          # hidden | aligned | nearest | back | random
     seam_gap: float = 10.0                 # % of the nozzle: loops stop this short of their start
     # precision
     resolution: float = 0.012              # mm, outline simplification

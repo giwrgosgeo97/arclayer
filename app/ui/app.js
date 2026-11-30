@@ -231,9 +231,9 @@ function renderSlots() {
   $('#filament-add').disabled = S.slots.length >= MAX_SLOTS;
   store.set('slots', S.slots);
 }
-function activateSlot(i) {
+async function activateSlot(i) {
   if (i === S.active) return;
-  if (isDirty('filament') && !confirm(`Discard unsaved changes to “${S.sel.filament}”?`)) return;
+  if (isDirty('filament') && !(await discardOk(S.sel.filament))) return;
   S.active = i;
   S.sel.filament = S.slots[i].preset;
   S.work.filament = clone(S.presets.filament[S.sel.filament]);
@@ -241,8 +241,8 @@ function activateSlot(i) {
   renderSlots();
   if (!$('#modal').classList.contains('hidden') && modal.cat === 'filament') renderModal();
 }
-function changeSlotPreset(i, name) {
-  if (i === S.active && isDirty('filament') && !confirm(`Discard unsaved changes to “${S.sel.filament}”?`)) return renderSlots();
+async function changeSlotPreset(i, name) {
+  if (i === S.active && isDirty('filament') && !(await discardOk(S.sel.filament))) return renderSlots();
   S.slots[i].preset = name;
   S.slots[i].color = S.presets.filament[name].color || S.slots[i].color;
   if (i === S.active) { S.sel.filament = name; S.work.filament = clone(S.presets.filament[name]); store.set('sel', S.sel); }
@@ -280,11 +280,11 @@ function matchPreset(tray) {
     || names.find((n) => (fil[n].type || '').toUpperCase() === type)
     || S.slots[0]?.preset || names[0];
 }
-function syncFromAms(trays) {
+async function syncFromAms(trays) {
   const t = (trays || []).filter((x) => x.unit === 0).sort((a, b) => a.tray - b.tray).slice(0, MAX_SLOTS);
   const last = t.reduce((m, x, k) => (x.type ? k : m), -1);
   if (last < 0) return toast('The printer reports no filament in the AMS lite', true);
-  if (isDirty('filament') && !confirm(`Discard unsaved changes to “${S.sel.filament}”?`)) return;
+  if (isDirty('filament') && !(await discardOk(S.sel.filament))) return;
   S.slots = t.slice(0, last + 1).map((x) => ({ preset: matchPreset(x), color: normHex(x.color) || '#cccccc' }));
   const n = S.slots.length;
   S.partTools = S.partTools.map((v) => Math.min(v, n - 1));
@@ -313,6 +313,47 @@ function selectPreset(cat, name) {
   updateModel();
   markStale();
 }
+// Nozzle buttons under the plate: the same printer with another nozzle (its own preset), and the process
+// switches to the same quality for that nozzle. Your connection details come along.
+function nozzleSiblings() {
+  const P = S.presets.printer, cur = P[S.sel.printer] || {};
+  const out = {};
+  for (const [n, p] of Object.entries(P)) {
+    if (!p.model || p.model !== cur.model || !!p._builtin !== !!cur._builtin) continue;
+    if (!cur._builtin && n !== S.sel.printer) continue;            // your own printers: just this one
+    const d = (+p.nozzle_diameter || 0.4).toFixed(1);
+    if (!out[d] || n === S.sel.printer) out[d] = n;
+  }
+  return out;
+}
+function renderNozzles() {
+  const box = $('#nozzle-btns');
+  if (!box) return;
+  box.innerHTML = '';
+  const sib = nozzleSiblings(), cur = nozzle().toFixed(1);
+  const sizes = Object.keys(sib).sort();
+  $('#nozzle-row').classList.toggle('hidden', sizes.length < 2);
+  for (const d of sizes)
+    box.append(el('button', { class: 'sm' + (d === cur ? ' on' : ''), title: `${sib[d]} and the matching process preset`,
+      onclick: () => setNozzle(d, sib[d]) }, d));
+}
+async function setNozzle(d, name) {
+  if (name === S.sel.printer) return;
+  if (isDirty('printer') && changedKeys('printer').some((k) => !CONNECTION_KEYS.includes(k)) && !(await discardOk(S.sel.printer))) return;
+  const conn = Object.fromEntries(CONNECTION_KEYS.filter((k) => S.work.printer[k]).map((k) => [k, S.work.printer[k]]));
+  const q = (S.sel.process.match(/^[\d.]+mm (.+?)(?: @[\d.]+ nozzle)?$/) || [])[1];
+  const target = S.presets.printer[name];
+  if (Object.keys(conn).length && CONNECTION_KEYS.some((k) => conn[k] && !target[k])) {   // keep the connection
+    try { await api('profiles/save', { category: 'printer', name, data: { ...target, ...conn } }); await reloadPresets(); } catch { }
+  }
+  selectPreset('printer', name);
+  if (q) {          // the same quality for the new nozzle (Standard stays Standard)
+    const pick = Object.keys(S.presets.process).find((n) => fitsNozzle(n) && n.includes(`mm ${q}`));
+    if (pick && pick !== S.sel.process && !isDirty('process')) selectPreset('process', pick);
+  }
+  renderNozzles();
+  toast(`${d} mm nozzle: printer “${S.sel.printer}”, process “${S.sel.process}”`);
+}
 function isDirty(cat) {
   const base = S.presets[cat][S.sel[cat]] || {};
   return Object.keys(S.work[cat]).some((k) => !k.startsWith('_') && JSON.stringify(S.work[cat][k]) !== JSON.stringify(base[k]));
@@ -328,6 +369,7 @@ function refreshSelects() {
     sel.innerHTML = '';
     if (cat === 'printer') {
       groupedOptions(sel, 'printer', S.sel.printer, (name) => name + (name === S.sel.printer && isDirty('printer') ? ' (modified)' : ''));
+      renderNozzles(); updateWebTab();
       $('#btn-print').textContent = isBambu() ? 'Print plate' : 'Save G-code';
       $('#btn-print').title = isBambu() ? 'Send to the printer (Device tab)' : 'Save the G-code, then print it from USB / SD or your printer’s web page';
       continue;
@@ -354,11 +396,30 @@ function ensureCompatibleProcess() {
   toast(`Process switched to “${pick}” for the ${nozzle()} mm nozzle` + (lh ? ` (was ${lh} mm layers)` : ''));
 }
 async function reloadPresets() { S.presets = await api('profiles'); }
+// the printer's own connection details: saved into any preset (built-in ones too), kept when it's restored
+const CONNECTION_KEYS = ['ip', 'serial', 'access_code', 'template_3mf', 'host_type', 'host', 'api_key', 'host_password', 'host_user', 'web_url'];
+const changedKeys = (cat) => {
+  const base = S.presets[cat][S.sel[cat]] || {};
+  return Object.keys(S.work[cat]).filter((k) => !k.startsWith('_') && JSON.stringify(S.work[cat][k]) !== JSON.stringify(base[k]));
+};
+// Built-in presets never change: saving changes to one makes a new preset with a name you choose.
+// Your own presets are saved as they are. Save as… always makes a new one.
 async function savePreset(cat, asNew = false) {
   let name = S.sel[cat];
-  if (asNew) {
-    name = prompt(`Name for the new ${LABELS[cat].toLowerCase()} preset:`, name + ' copy');
-    if (!name) return false;
+  const P = S.presets[cat], builtin = !!(P[name] || {})._builtin;
+  const onlyConnection = cat === 'printer' && changedKeys(cat).every((k) => CONNECTION_KEYS.includes(k));
+  if (asNew || (builtin && !onlyConnection)) {
+    const what = LABELS[cat].toLowerCase();
+    let def = name.replace(/ \(\d+\)$/, '') + ' (my)';
+    for (let i = 2; P[def]; i++) def = name + ` (my ${i})`;
+    for (;;) {
+      name = await askText(asNew ? `Save as a new ${what} preset` : `“${name}” is a built-in preset`,
+        asNew ? 'Name for the new preset:' : 'Built-in presets stay as they are. Your changes are saved as a new preset with this name:', def);
+      if (!name) return false;
+      if (P[name]?._builtin) { toast('That name belongs to a built-in preset: pick another', true); def = name + ' (my)'; continue; }
+      if (P[name] && !(await sure(`Replace your preset “${name}”?`, 'A preset with this name already exists.', 'Replace', true))) { def = name; continue; }
+      break;
+    }
   }
   const r = await api('profiles/save', { category: cat, name, data: S.work[cat] });
   await reloadPresets();
@@ -389,8 +450,8 @@ function resetWork(cat) {
 async function restoreDefaults(cat) {
   const name = S.sel[cat];
   if (!S.presets[cat][name]._builtin) return toast('Only built-in presets have factory defaults. Your own presets can be reset to their last save.', true);
-  if (!confirm(`Restore “${name}” to its factory settings?\n\nAll saved changes to this preset are replaced.` +
-    (cat === 'printer' ? ' Your connection details and Bambu template are kept.' : ''))) return;
+  if (!(await sure(`Restore “${name}” to its factory settings?`, 'All saved changes to this preset are replaced.' +
+    (cat === 'printer' ? ' Your connection details and Bambu template are kept.' : ''), 'Restore', true))) return;
   await api('profiles/reset', { category: cat, name });
   await reloadPresets();
   S.work[cat] = clone(S.presets[cat][name]);
@@ -410,10 +471,11 @@ function resetField(cat, f, rerender) {
 async function deletePreset(cat) {
   const name = S.sel[cat];
   if (S.presets[cat][name]._builtin) return toast('Built-in presets can’t be deleted (you can edit and save them)', true);
-  if (!confirm(`Delete the ${LABELS[cat].toLowerCase()} preset “${name}”? This can’t be undone.`)) return;
+  if (!(await sure(`Delete the ${LABELS[cat].toLowerCase()} preset “${name}”?`, 'This can’t be undone.', 'Delete', true))) return;
   await api('profiles/delete', { category: cat, name });
   await reloadPresets();
-  selectPreset(cat, Object.keys(S.presets[cat])[0]);
+  const names = Object.keys(S.presets[cat]);
+  selectPreset(cat, cat === 'process' ? names.find((n) => fitsNozzle(n) && /Standard/.test(n)) || names.find(fitsNozzle) || names[0] : names[0]);
   toast(`Deleted “${name}”`);
 }
 
@@ -566,6 +628,9 @@ function renderModal() {
   $('#modal-delete').disabled = !!S.presets[cat][S.sel[cat]]._builtin;
   $('#modal-reset').disabled = !isDirty(cat);
   $('#modal-restore').disabled = !S.presets[cat][S.sel[cat]]._builtin;
+  const locked = !!S.presets[cat][S.sel[cat]]._builtin && !(cat === 'printer' && changedKeys(cat).every((k) => CONNECTION_KEYS.includes(k)));
+  $('#modal-save').textContent = locked ? 'Save as new…' : 'Save';
+  $('#modal-save').title = locked ? 'Built-in presets stay as they are: your changes become a new preset' : 'Save the changes to this preset';
   $('#modal-title').textContent = `${LABELS[cat]} settings` + (cat === 'filament' && S.slots.length > 1 ? ` (filament ${S.active + 1})` : '');
 }
 
@@ -852,6 +917,87 @@ function showLoaded(info, geometryOnly = false) {
   renderCalibPanel();
   reportState();
 }
+// a model is on the plate: another model goes next to it (its filaments, support paint and colour changes stay)
+const canAdd = () => !!S.model && !S.calib;
+function showAdded(info, arrange = true) {
+  const tools = S.partTools.slice(), changes = S.toolChanges.slice(), paint = paintReq();
+  const pl = { ...S.placement, orient: S.placement.orient.slice() };
+  const n0 = tools.length;
+  setModel(info);
+  S.placement = pl;
+  // copies keep their original's filament; new models get the selected filament
+  S.partTools = info.parts.map((_, k) => tools[k] ?? (info.source ? tools[info.source[k - n0]] : undefined) ?? Math.min(S.active, S.slots.length - 1));
+  S.toolChanges = changes;
+  loadPaint(paint);
+  renderObjects(); updateModelColors(); updateModel();
+  S.dirty = true;
+  markStale(); setView('prepare'); reportState();
+  if (!arrange) {
+    S.placement.x = (+S.work.printer.bed_x) / 2; S.placement.y = (+S.work.printer.bed_y) / 2;
+    syncPlacementInputs(); updateModel(); placePivot();
+    return;
+  }
+  return arrangeModel();
+}
+// Copy / paste (Ctrl+C, Ctrl+V) and Fill the bed: the selected object, or everything on the plate
+let clip = null;
+function copyParts() {
+  if (!S.model || S.calib) return toast('Nothing to copy', true);
+  clip = S.selPart >= 0 ? [S.selPart] : S.parts.map((_, k) => k);
+  toast(S.selPart >= 0 ? `Copied “${S.parts[S.selPart].name}”: Ctrl+V pastes it` : 'Copied everything on the plate: Ctrl+V pastes it');
+}
+async function duplicate(fill) {
+  if (!S.model || S.calib) return toast(S.calib ? 'A calibration print is one object: it can\u2019t be copied' : 'Import a model first', true);
+  const parts = fill ? (S.selPart >= 0 ? [S.selPart] : []) : clip;
+  if (!fill && !parts) return toast('Select an object and press Ctrl+C first (nothing selected copies the whole plate)', true);
+  toast(fill ? 'Fitting as many copies as the plate holds…' : 'Pasting…');
+  try {
+    const r = await api('model/duplicate', { parts, fill, count: 1, printer: S.sel.printer, filament: S.sel.filament, process: S.sel.process,
+      printer_overrides: S.work.printer, process_overrides: S.work.process, placement: placementReq() });
+    showAdded(r, false);
+    toast(r.text);
+  } catch (e) { toast(e.message, true); }
+}
+async function removeSelected() {
+  if (S.selPart < 0 || S.parts.length < 2) return $('#btn-remove').click();
+  const k = S.selPart, tools = S.partTools.filter((_, i) => i !== k);
+  try {
+    const r = await api('model/remove-part', { part: k, placement: placementReq() });
+    const pl = { ...S.placement, orient: S.placement.orient.slice() }, changes = S.toolChanges.slice();
+    setModel(r);
+    S.placement = pl; S.partTools = tools; S.toolChanges = changes;
+    S.placement.x += r.plate_shift[0]; S.placement.y += r.plate_shift[1];      // the rest stays where it was
+    syncPlacementInputs(); renderObjects(); updateModelColors(); updateModel(); placePivot();
+    S.dirty = true; markStale(); reportState();
+    toast(`Removed “${r.removed}”`);
+  } catch (e) { toast(e.message, true); }
+}
+async function addFile(file) {
+  toast(`Adding ${file.name}…`);
+  try {
+    await showAdded(await upload('model', file, { 'X-Add': '1', 'X-Placement': encodeURIComponent(JSON.stringify(placementReq())) }));
+  } catch (e) { toast(e.message, true); }
+}
+// several files dropped (or picked): the first opens (or is added), the rest are added
+async function importFiles(files) {
+  files = [...files].filter((f) => /\.(stl|obj|3mf|ply)$/i.test(f.name));
+  if (!files.length) return toast('Drop STL, OBJ, 3MF or PLY files', true);
+  for (const f of files) {
+    if (canAdd() && !/\.3mf$/i.test(f.name)) await addFile(f);
+    else if (canAdd() && files.length > 1) await addFile(f);
+    else await importFile(f);
+  }
+}
+async function addDialog() {
+  try {
+    const r = await api('open', { kind: 'add' });
+    if (r.nodialog) return $('#file-model').click();
+    for (const path of r.paths || []) {
+      toast(`Adding ${path.split(/[\\/]/).pop()}…`);
+      await showAdded(await api('open-path', { path, add: true, placement: placementReq() }));
+    }
+  } catch (e) { toast(e.message, true); }
+}
 async function importFile(file, geometryOnly = false, asked = false) {
   if (!file) return;
   if (!asked && !(await guardUnsaved('opening another model'))) return;
@@ -936,19 +1082,33 @@ async function saveProject(saveAs = false) {
   } catch (e) { toast(e.message, true); return false; }
 }
 // "Save changes?" box: resolves to one of the button keys ('cancel' on Esc)
-function ask(title, text, buttons) {
+// the app's own question window (never the browser's confirm/prompt boxes). input: a default text to edit
+function ask(title, text, buttons, input = null) {
   return new Promise((resolve) => {
-    const box = $('#ask'), btns = $('#ask-btns');
+    const box = $('#ask'), btns = $('#ask-btns'), inp = $('#ask-input');
     $('#ask-title').textContent = title; $('#ask-text').textContent = text;
+    inp.classList.toggle('hidden', input == null); inp.value = input ?? '';
     btns.innerHTML = '';
-    const done = (k) => { box.classList.add('hidden'); document.removeEventListener('keydown', onKey, true); resolve(k); };
-    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); done('cancel'); } };
+    const done = (k) => { box.classList.add('hidden'); document.removeEventListener('keydown', onKey, true); resolve(input == null ? k : { k, text: inp.value.trim() }); };
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.stopPropagation(); done('cancel'); }
+      else if (e.key === 'Enter' && input != null && document.activeElement === inp) { e.preventDefault(); done(buttons.find((b) => (b[2] || '').includes('primary'))?.[0] || 'ok'); }
+    };
     for (const [k, label, cls] of buttons) btns.append(el('button', { class: cls || '', onclick: () => done(k) }, label));
     document.addEventListener('keydown', onKey, true);
     box.classList.remove('hidden');
-    btns.querySelector('.primary')?.focus();
+    if (input != null) { inp.focus(); inp.select(); } else btns.querySelector('.primary')?.focus();
   });
 }
+// yes/no in the app's window
+const sure = async (title, text = '', ok = 'OK', danger = false) =>
+  (await ask(title, text, [['cancel', 'Cancel'], ['ok', ok, danger ? 'primary danger' : 'primary']])) === 'ok';
+// a name typed in the app's window, or null
+const askText = async (title, text, def, ok = 'Save') => {
+  const r = await ask(title, text, [['cancel', 'Cancel'], ['ok', ok, 'primary']], def);
+  return r.k === 'ok' && r.text ? r.text : null;
+};
+const discardOk = (name) => sure('Discard unsaved changes?', `“${name}” has changes that aren’t saved.`, 'Discard');
 const projectTitle = () => (S.projectPath ? S.projectPath.split(/[\\/]/).pop() : (S.model ? S.model.name : 'Untitled'));
 async function guardUnsaved(verb) {           // true when it's fine to go on
   if (!(S.dirty && S.model)) return true;
@@ -988,8 +1148,31 @@ async function openDialog(kind) {        // kind: 'project' (with settings) or '
     showLoaded(r, kind === 'model');
   } catch (e) { toast(e.message, true); }
 }
+// plate queue: sliced plates that print before the current one, with a pause between plates
+function renderQueue() {
+  const b = $('#btn-queue'), n = (S.queue || []).length;
+  b.disabled = !S.sliced && !n;
+  b.textContent = n ? `▤ ${n} queued` : '＋ Queue';
+  b.title = n ? `${n} plate${n > 1 ? 's' : ''} print before this one, with a pause between plates. Click for the list`
+    : 'Add this sliced plate to the plate queue: slice the next plate, and Print sends them all in one go, pausing between plates so you can take each print off';
+}
+async function queueMenu(anchor) {
+  const add = { content: [el('span', { class: 'ic' }, '＋'), 'Add this sliced plate'], disabled: !S.sliced,
+    title: 'Keep this plate: it prints before the next one you slice', onclick: async () => {
+      try { S.queue = (await api('queue/add', {})).plates; renderQueue(); toast(`Plate queued (${S.queue.length}). Load the next plate, slice it, then Print: they print one after another`); }
+      catch (e) { toast(e.message, true); }
+    } };
+  if (!(S.queue || []).length) return add.onclick();
+  const items = [{ heading: 'Printed first, in this order' }];
+  S.queue.forEach((q, i) => items.push({ content: [el('span', { class: 'ic' }, String(i + 1)), `${q.name} · ${fmtTime(q.time_s)} · ${q.filament_g.toFixed(0)} g`],
+    title: 'Click to take it out of the queue', onclick: async () => { S.queue = (await api('queue/remove', { index: i })).plates; renderQueue(); toast(`Removed “${q.name}” from the queue`); } }));
+  items.push({ content: [el('span', { class: 'ic' }, '▶'), 'Then: the plate on screen'], disabled: true }, { sep: true }, add,
+    { content: [el('span', { class: 'ic' }, '✕'), 'Clear the queue'], onclick: async () => { S.queue = (await api('queue/clear', {})).plates; renderQueue(); } });
+  openMenu(anchor, items, {});
+}
 async function exportKind(kind) {
   if (!S.sliced) return toast('Slice the plate first', true);
+  if ((S.queue || []).length) toast(`The file holds ${S.queue.length + 1} plates, with a pause after each one`);
   try {
     const r = await api('export', { kind, ask: true });
     if (r.cancelled) return;
@@ -1014,7 +1197,7 @@ async function fileMenu(anchor) {
     { content: [el('span', { class: 'ic' }, '💾'), 'Save project'], key: 'Ctrl+S', disabled: !S.model, onclick: () => saveProject(false) },
     { content: [el('span', { class: 'ic' }, ''), 'Save project as…'], key: 'Ctrl+Shift+S', disabled: !S.model, onclick: () => saveProject(true) },
     { sep: true },
-    { content: [el('span', { class: 'ic' }, '⤓'), 'Import model…'], key: 'Ctrl+I', title: 'STL, OBJ, 3MF, PLY (geometry only)', onclick: () => openDialog('model') },
+    { content: [el('span', { class: 'ic' }, '⤓'), 'Import model…'], key: 'Ctrl+I', title: 'STL, OBJ, 3MF, PLY. With a model on the plate, the new one is added next to it', onclick: () => $('#btn-import').click() },
     { sep: true },
     { content: [el('span', { class: 'ic' }, '☰'), 'Printers & filaments…'], title: 'Choose which printers and filaments the lists show', onclick: () => openChooser(false) },
     { content: [el('span', { class: 'ic' }, '✦'), 'Show the intro'], onclick: () => showIntro(null) },
@@ -1158,7 +1341,21 @@ function renderCalibPanel() {
   if (!S.sliced) box.append(el('div', { class: 'read' }, 'Slice the plate, print it, then come back here with the result.'));
   box.append(el('div', { class: 'read' }, el('b', {}, 'Reading the print: '), c.read));
   if (c.notes?.length) box.append(el('div', {}, el('div', { class: 'read' }, 'This print uses:'), el('ul', {}, ...c.notes.map((n) => el('li', {}, n)))));
-  if (c.result && c.steps.length) {
+  if (c.result?.mode === 'info' && c.steps.length) {     // a value to set on the printer itself (Z offset)
+    const sel = el('select', {});
+    c.steps.forEach((st, i) => sel.append(el('option', { value: i }, st.label)));
+    sel.value = String(c.pick ?? Math.floor(c.steps.length / 2));
+    const out = el('div', { class: 'newval' });
+    const show = () => {
+      c.pick = +sel.value;
+      const v = c.steps[c.pick].value;
+      out.textContent = v === 0 ? 'Your Z offset is right: nothing to change.'
+        : `${c.result.label}: ${v > 0 ? '+' : ''}${v} mm (${v < 0 ? 'nozzle closer to the bed' : 'nozzle further from the bed'}). ${c.result.how}`;
+    };
+    sel.onchange = show;
+    show();
+    box.append(el('div', { class: 'read' }, el('b', {}, 'Best result:')), sel, out);
+  } else if (c.result && c.steps.length) {
     const sel = el('select', {});
     c.steps.forEach((st, i) => sel.append(el('option', { value: i }, st.label)));
     sel.value = String(c.pick ?? Math.floor(c.steps.length / 2));
@@ -1627,7 +1824,7 @@ function markStale() {
   touch();
   if (!S.sliced) return;
   S.sliced = false;
-  $('#btn-print').disabled = true; $('#btn-export').disabled = true;
+  $('#btn-print').disabled = true; $('#btn-export').disabled = true; $('#btn-queue').disabled = !(S.queue || []).length;
   emptyGroup(previewGroup); P = null; renderLegend();
   $('#preview-empty').classList.remove('hidden');
   $('#layer-slider').classList.add('hidden'); $('#move-slider').classList.add('hidden'); stopPlay(); simStop(); $('#sim-btn').classList.add('hidden');
@@ -1667,7 +1864,7 @@ async function slice() {
       const data = await api('preview');
       buildPreview(data, j.stats, j.collision);
       S.sliced = true;
-      $('#btn-print').disabled = false; $('#btn-export').disabled = false;
+      $('#btn-print').disabled = false; $('#btn-export').disabled = false; renderQueue();
       S.fileFilaments = j.stats.filaments || [];
       renderAmsMap();
       $('#preview-empty').classList.add('hidden');
@@ -1904,6 +2101,7 @@ $('#live-cam').onchange = (e) => liveCam(e.target.value);
 
 // ------------------------------------------------------------------ when a spool runs out
 const RUNOUT_NOTES = {
+  chain: 'First the printer’s own auto refill (another slot with the same filament). If it has none, the app switches to the next slot in your order and resumes, whatever filament is in it. If no slot is left, the printer pauses and waits for you. Keep the app open for the second step (it can be minimised).',
   pause: 'The printer pauses and waits for you to load filament (Bambu\'s default).',
   printer: 'The printer switches by itself to another slot with the same filament (same type and colour). It picks the slot; this works even with the app closed.',
   order: 'The app switches to the next slot in your order and resumes, whatever filament is in it (keep the app open, it can be minimised). Slots after the last one in your order are not used. Use the same type of filament: the temperature stays the same.',
@@ -1933,10 +2131,10 @@ function syncRunoutPick() {
   renderRunoutSlots();
 }
 function showRunout(cfg) {
-  $('#runout-mode').value = cfg.mode || 'pause';
+  $('#runout-mode').value = cfg.mode || 'chain';
   runoutPick = [...(cfg.order || [1, 2, 3, 4])];
   syncRunoutPick();
-  $('#runout-order-row').classList.toggle('hidden', $('#runout-mode').value !== 'order');
+  $('#runout-order-row').classList.toggle('hidden', !['order', 'chain'].includes($('#runout-mode').value));
   $('#runout-note').textContent = RUNOUT_NOTES[$('#runout-mode').value];
 }
 async function saveRunout() {
@@ -1944,13 +2142,14 @@ async function saveRunout() {
   try {
     const r = await api('runout', { mode, order: $('#runout-order').value });
     showRunout({ mode, order: r.order });
-    toast(mode === 'order' ? `Runout order saved: ${r.order.join(' > ')}` : mode === 'printer' ? 'Printer auto refill on' : 'The printer will pause on a runout');
+    toast(mode === 'order' ? `Runout order saved: ${r.order.join(' > ')}` : mode === 'chain' ? `Auto refill, then ${r.order.join(' > ')}, then pause`
+      : mode === 'printer' ? 'Printer auto refill on' : 'The printer will pause on a runout');
     if (!r.printer_told) toast('Connect to the printer so it gets the setting too', true);
   } catch (e) { toast(e.message, true); }
 }
 $('#runout-mode').onchange = () => {
   showRunout({ mode: $('#runout-mode').value, order: runoutPick.length ? runoutPick : [1, 2, 3, 4] });
-  if ($('#runout-mode').value !== 'order') saveRunout();
+  saveRunout();
 };
 $('#runout-save').onclick = saveRunout;
 $('#runout-clear').onclick = () => { runoutPick = []; syncRunoutPick(); };
@@ -2002,9 +2201,37 @@ setInterval(async () => {
   }
 }, 20000);
 
+// Klipper / OctoPrint / PrusaLink: the printer's own web page (Fluidd, Mainsail…) in its own tab
+function webUrl() {
+  const p = S.work.printer || {};
+  const kind = p.host_type || '';
+  let host = String(p.host || '').trim();
+  if (p.web_url && String(p.web_url).trim()) return String(p.web_url).trim().replace(/^(?!https?:\/\/)/i, 'http://');
+  if (!host || kind === 'bambu' || (!kind && (p.vendor || 'Bambu Lab') === 'Bambu Lab')) return '';
+  if (!/^https?:\/\//i.test(host)) host = 'http://' + host;
+  try {
+    const u = new URL(host);
+    if (kind === 'moonraker' || (!kind && u.port === '7125')) { if (u.port === '7125') u.port = ''; u.pathname = '/'; }
+    return u.toString();
+  } catch { return ''; }
+}
+function updateWebTab() {
+  const url = webUrl(), b = $('#tab-web');
+  b.classList.toggle('hidden', !url);
+  const kind = S.work.printer?.host_type;
+  b.textContent = kind === 'octoprint' ? 'OctoPrint' : kind === 'prusalink' ? 'PrusaLink' : 'Fluidd / Mainsail';
+  b.title = url ? `The printer's own web page (${url}), inside ArcLayer` : '';
+  if (!url && S.view === 'web') setView('device');
+}
+function showWeb() {
+  const url = webUrl(), f = $('#web-frame');
+  $('#web-url').textContent = url;
+  if (url && f.dataset.url !== url) { f.dataset.url = url; f.src = url; }
+}
 function setView(v) {
   S.view = v;
-  document.body.classList.remove('view-prepare', 'view-preview', 'view-device');
+  document.body.classList.remove('view-prepare', 'view-preview', 'view-device', 'view-web');
+  if (v === 'web') showWeb();
   document.body.classList.add('view-' + v);
   $$('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
   modelGroup.visible = v === 'prepare';
@@ -2086,7 +2313,7 @@ function modelChanged() {
 async function arrangeModel() {
   if (!S.model) return toast('Import a model first', true);
   if (S.calib) return toast('A calibration print is one object: nothing to arrange', true);
-  if (S.parts.length < 2) return toast('The model is one part: there is nothing to arrange. Several objects come in as separate parts of one file (3MF, or an STL/OBJ with separate bodies)', true);
+  if (S.parts.length < 2) return toast('Only one object on the plate: nothing to arrange. Drop more models on the plate (or Import) to add them', true);
   const model = S.model;
   let r;
   try {
@@ -2404,6 +2631,7 @@ window.addEventListener('keydown', (e) => {
   const k = e.key.toLowerCase();
   if (map[k]) { setTool(map[k]); e.preventDefault(); }
   if (k === 'a' && S.model) { arrangeModel(); e.preventDefault(); }
+  if (e.key === 'Delete' && S.model && !S.calib) { removeSelected(); e.preventDefault(); }
   if (e.key === 'Escape' && T.tool) setTool(null);
 });
 $$('#gizmo-bar button').forEach((b) => { b.onclick = () => setTool(b.dataset.tool); });
@@ -2411,8 +2639,8 @@ $$('#gizmo-bar button').forEach((b) => { b.onclick = () => setTool(b.dataset.too
 // ------------------------------------------------------------------ wiring
 function wire() {
   $$('#tabs button').forEach((b) => (b.onclick = () => setView(b.dataset.view)));
-  for (const cat of ['printer', 'process']) $(`#${cat}-select`).onchange = (e) => {
-    if (isDirty(cat) && !confirm(`Discard unsaved changes to “${S.sel[cat]}”?`)) { refreshSelects(); return; }
+  for (const cat of ['printer', 'process']) $(`#${cat}-select`).onchange = async (e) => {
+    if (isDirty(cat) && !(await discardOk(S.sel[cat]))) { refreshSelects(); return; }
     selectPreset(cat, e.target.value);
   };
   $('#printer-edit').onclick = () => openEditor('printer');
@@ -2459,13 +2687,16 @@ function wire() {
   $('#modal-save').onclick = () => savePreset(modal.cat).then(renderModal).catch((e) => toast(e.message, true));
   $('#modal-saveas').onclick = () => savePreset(modal.cat, true).then(renderModal).catch((e) => toast(e.message, true));
   $('#modal-delete').onclick = () => deletePreset(modal.cat).then(renderModal).catch((e) => toast(e.message, true));
-  $('#modal-preset').onchange = (e) => {
-    if (isDirty(modal.cat) && !confirm(`Discard unsaved changes to “${S.sel[modal.cat]}”?`)) return renderModal();
+  $('#modal-preset').onchange = async (e) => {
+    if (isDirty(modal.cat) && !(await discardOk(S.sel[modal.cat]))) return renderModal();
     selectPreset(modal.cat, e.target.value); renderModal();
   };
 
-  $('#btn-import').onclick = () => (S.hasWindow ? openDialog('model') : $('#file-model').click());
-  $('#file-model').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; importFile(f, true); };
+  $('#btn-import').onclick = () => (S.hasWindow ? (canAdd() ? addDialog() : openDialog('model')) : $('#file-model').click());
+  $('#file-model').onchange = (e) => {
+    const fs = [...e.target.files]; e.target.value = '';
+    if (canAdd()) importFiles(fs); else if (fs.length) importFile(fs[0], true).then(() => fs.length > 1 && importFiles(fs.slice(1)));
+  };
   $('#btn-file').onclick = (e) => fileMenu(e.currentTarget);
   $('#btn-calib').onclick = (e) => calibMenu(e.currentTarget);
   $('#printer-choose').onclick = () => openChooser(false, 'printer');
@@ -2489,20 +2720,29 @@ function wire() {
   window.addEventListener('keydown', (e) => {
     if (!(e.ctrlKey || e.metaKey) || e.altKey || !$('#ask').classList.contains('hidden')) return;
     const k = e.key.toLowerCase();
-    const act = { n: newProject, o: () => openDialog('project'), s: () => saveProject(e.shiftKey), i: () => openDialog('model'),
-      g: () => exportKind(plateKind()) }[k];
+    const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '') || window.getSelection()?.toString();
+    const act = { n: newProject, o: () => openDialog('project'), s: () => saveProject(e.shiftKey), i: () => $('#btn-import').click(),
+      g: () => exportKind(plateKind()),
+      ...(typing || S.view !== 'prepare' ? {} : { c: copyParts, v: () => duplicate(false) }) }[k];
     if (act) { e.preventDefault(); act(); }
   });
   window.addEventListener('beforeunload', (e) => { if (!S.hasWindow && S.dirty && S.model) { e.preventDefault(); e.returnValue = ''; } });
   for (const k of ['x', 'y', 'scale', 'rot']) $('#obj-' + k).onchange = (e) => { S.placement[k] = +e.target.value; updateModel(); markStale(); };
   $('#btn-center').onclick = () => { S.placement.x = (+S.work.printer.bed_x) / 2; S.placement.y = (+S.work.printer.bed_y) / 2; syncPlacementInputs(); updateModel(); markStale(); };
   $('#btn-arrange').onclick = arrangeModel;
-  $('#btn-remove').onclick = async () => { if (!(await guardUnsaved('removing the model'))) return; setModel(null); markStale(); S.projectPath = null; S.dirty = false; S.calib = null; renderCalibPanel(); reportState(); };
+  $('#web-reload').onclick = () => { const f = $('#web-frame'); f.src = webUrl(); };
+  $('#web-open').onclick = () => api('open-printer-page', { url: webUrl(), printer: S.sel.printer }).catch((e) => toast(e.message, true));
+  $('#btn-queue').onclick = (e) => queueMenu(e.currentTarget);
+  $('#btn-copy').onclick = () => { copyParts(); if (clip) duplicate(false); };
+  $('#btn-fill').onclick = () => duplicate(true);
+  $('#btn-remove').onclick = async () => {
+    if (S.selPart >= 0 && S.parts.length > 1 && !S.calib) return removeSelected();
+    if (!(await guardUnsaved('removing the model'))) return; setModel(null); markStale(); S.projectPath = null; S.dirty = false; S.calib = null; renderCalibPanel(); reportState(); };
 
   const stage = $('#stage');
   stage.addEventListener('dragover', (e) => { e.preventDefault(); stage.classList.add('dragover'); });
   stage.addEventListener('dragleave', (e) => { if (e.target === stage || !stage.contains(e.relatedTarget)) stage.classList.remove('dragover'); });
-  stage.addEventListener('drop', (e) => { e.preventDefault(); stage.classList.remove('dragover'); importFile(e.dataTransfer.files[0]); });
+  stage.addEventListener('drop', (e) => { e.preventDefault(); stage.classList.remove('dragover'); importFiles(e.dataTransfer.files); });
 
   wireHelp();
   wireReport();
@@ -2669,18 +2909,22 @@ function wire() {
   ps.onchange = () => { S.plate = ps.value; api('plate', { plate: S.plate }).catch(() => {}); buildBed(); markStale(); };
   renderAmsMap();
   $('#dev-settings').onclick = () => { openEditor('printer'); modal.tab = 'Connection'; renderModal(); };
-  $$('[data-cmd]').forEach((b) => (b.onclick = () => {
-    if (b.dataset.cmd === 'stop' && !confirm('Stop the current print? It can’t be resumed.')) return;
+  $$('[data-cmd]').forEach((b) => (b.onclick = async () => {
+    if (b.dataset.cmd === 'stop' && !(await sure('Stop the current print?', 'It can’t be resumed.', 'Stop print', true))) return;
     api('device/command', { command: b.dataset.cmd }).then(() => toast('Sent: ' + b.textContent)).catch((e) => toast(e.message, true));
   }));
   $('#dev-send').onclick = async () => {
     if (!S.sliced) return toast('Slice the plate first', true);
-    if (!confirm('Upload the sliced plate to the printer and start printing now?')) return;
+    const nq = (S.queue || []).length;
+    if (!(await sure(nq ? `Print ${nq + 1} plates in a row?` : 'Start printing?', nq
+      ? `${S.queue.map((q) => q.name).join(', ')}, then this plate, on ${S.devActive || S.sel.printer}. After each plate the printer pauses: take the print off, put the plate back and press Resume on the printer.`
+      : `Upload the sliced plate to ${S.devActive || S.sel.printer} and start printing now.`, 'Print'))) return;
     $('#dev-send').disabled = true;
     toast('Uploading, then waiting for the printer to start (up to 25 s)…');
     try {
       const r = await api('device/send', { ...sendOptions(), ams_map: Object.fromEntries((S.fileFilaments || []).map((f) => [f.slot, S.amsMap?.[f.slot] ?? f.slot])) });
       toast(`Uploaded ${r.remote}: the printer started the print`);
+      if (nq) { S.queue = (await api('queue/clear', {})).plates; renderQueue(); }
     } catch (e) { toast(e.message, true); }
     $('#dev-send').disabled = false;
   };

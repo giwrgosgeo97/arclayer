@@ -116,6 +116,7 @@ class State:
         self.cams = Cameras()
         self.lock = threading.Lock()
         self.pending = []            # files to open, from the command line or a second app start
+        self.queue = []              # sliced plates printed before the current one, with a pause between plates
         self.dirty = False           # the page reports unsaved project changes here
         self.title = ""
         self.close_requested = False
@@ -149,6 +150,7 @@ def load_model(name, data=None, path=None, as_project=True):
                 parts.append(m)
         else:
             parts = load_parts(path)
+            _name_parts(parts, name)
     except Exception as e:
         if name.lower().endswith(".3mf") and project.is_sliced_3mf(path):
             raise ValueError("This is a sliced print file (.gcode.3mf): it holds G-code, not a model to edit. "
@@ -169,6 +171,79 @@ def load_model(name, data=None, path=None, as_project=True):
     return out
 
 
+def _linear(placement):
+    """The plate placement's rotation and scale (3x3), as placement_matrix applies them."""
+    p = placement or {}
+    L = np.eye(3)
+    o = p.get("orient")
+    if o is not None and len(o) == 9:
+        R = np.asarray(o, float).reshape(3, 3)
+        u, _, vt = np.linalg.svd(R)
+        if np.linalg.det(u @ vt) > 0:
+            L = u @ vt
+    L = L * (float(p.get("scale", 100) or 100) / 100.0)
+    rz = np.radians(float(p.get("rot_z", 0) or 0))
+    return np.array([[np.cos(rz), -np.sin(rz), 0], [np.sin(rz), np.cos(rz), 0], [0, 0, 1]]) @ L
+
+
+def _name_parts(parts, name):
+    """Parts of an STL / OBJ / PLY are named after the file (the name inside an STL is often junk);
+    a 3MF's objects keep their own names."""
+    base = os.path.splitext(os.path.basename(name))[0]
+    for k, m in enumerate(parts):
+        if name.lower().endswith(".3mf") and m.metadata.get("name"):
+            continue
+        m.metadata["name"] = base if len(parts) == 1 else f"{base} {k + 1}"
+
+
+def add_model(name, data=None, path=None, placement=None):
+    """Put another model on the plate next to the one already there (its parts join the plate's parts).
+    The plate's scale and rotation apply to every part, so the new parts get the inverse first:
+    they come in at their own size and orientation. The page then auto-arranges the plate."""
+    if S.mesh is None or S.calib is not None:
+        return load_model(name, data, path, as_project=False)
+    name = _clean_name(name or (os.path.basename(path) if path else "model.stl"))
+    if not name.lower().endswith(MODEL_EXT):
+        raise ValueError("Supported model files: STL, OBJ, 3MF, PLY")
+    if path is None:
+        path = os.path.join(WORK, name)
+        with open(path, "wb") as f:
+            f.write(data)
+    elif not os.path.isfile(path):
+        raise FileNotFoundError(f"File not found: {path}")
+    if name.lower().endswith(".3mf") and project.read_meta(path):
+        new = []
+        for pname, m in load_3mf_parts(path, use_build=False):
+            m.metadata["name"] = pname
+            new.append(m)
+    else:
+        new = load_parts(path)
+        _name_parts(new, name)
+    if len(S.parts) + len(new) > 256:
+        raise ValueError("That's too many parts on one plate (256 at most)")
+    for m in new:
+        m.merge_vertices()
+    old_base = os.path.splitext(S.model_name or "model")[0]
+    for k, m in enumerate(S.parts):
+        if not m.metadata.get("name"):
+            m.metadata["name"] = old_base if len(S.parts) == 1 else f"{old_base} {k + 1}"
+    inv = np.eye(4)
+    inv[:3, :3] = np.linalg.inv(_linear(placement))
+    group = trimesh.util.concatenate(new) if len(new) > 1 else new[0].copy()
+    group.apply_transform(inv)
+    for m in new:
+        m.apply_transform(inv)
+    lo, hi = group.bounds
+    olo, ohi = S.mesh.bounds
+    # beside the plate's parts (in the plate's own coordinates; the arrange step tidies it up)
+    d = [ohi[0] + 10 - lo[0], (olo[1] + ohi[1]) / 2 - (lo[1] + hi[1]) / 2, olo[2] - lo[2]]
+    for m in new:
+        m.apply_translation(d)
+    out = _use_parts(S.parts + new, S.model_name or name, S.model_path)
+    out["added"] = len(new)
+    return out
+
+
 def _use_parts(parts, shown, path=None):
     """Make these meshes the model on the plate (centred, on the bed). Returns the model info for the page."""
     mesh = trimesh.util.concatenate(parts) if len(parts) > 1 else parts[0].copy()
@@ -184,6 +259,79 @@ def _use_parts(parts, shown, path=None):
             "parts": [{"name": base if len(parts) == 1 else (m.metadata.get("name") or f"Part {k + 1}"),
                        "faces": int(len(m.faces)),
                        "tris": m.triangles.astype(np.float32).reshape(-1, 3)} for k, m in enumerate(parts)]}
+
+
+def _plate_ctx(req):
+    """Settings, placement matrix and gap for arranging (from the page's printer / process choice)."""
+    presets = profiles.list_all()
+    printer = {**presets["printer"][req["printer"]], **(req.get("printer_overrides") or {})}
+    pname = req["process"]
+    if pname not in presets["process"]:
+        pname = re.sub(r" @A1(?: (\d\.\d+) nozzle)?$", lambda m: f" @{float(m.group(1)):g} nozzle" if m.group(1) else "", pname)
+    process = {**presets["process"][pname], **(req.get("process_overrides") or {})}
+    fil = presets["filament"].get(req.get("filament")) or next(iter(presets["filament"].values()))
+    s = profiles.build_settings(printer, fil, process)
+    M = placement_matrix(S.mesh, s, req.get("placement") or {})
+    gap, why = arrange_mod.gap_for(s)
+    return s, M, gap, why
+
+
+def duplicate_model(req):
+    """Copy / paste and Fill the bed: copies of some parts (the selected object, or the whole plate), then the
+    plate is arranged. fill=True adds as many copies as fit. Returns the new parts for the page."""
+    if S.mesh is None:
+        raise ValueError("No model loaded")
+    if S.calib is not None:
+        raise ValueError("A calibration print is one object: it can't be copied")
+    s, M, gap, why = _plate_ctx(req)
+    L = M[:3, :3]
+    grp, _ = arrange_mod.groups(S.parts, L)
+    want = [int(k) for k in (req.get("parts") or []) if 0 <= int(k) < len(S.parts)] or list(range(len(S.parts)))
+    # copy whole objects: parts that touch the chosen ones (a body and its painted-on details) come along
+    src = sorted({k for g in grp if set(g) & set(want) for k in g})
+    if req.get("fill"):
+        from shapely.geometry import MultiPoint
+        from shapely.ops import unary_union
+        out = lambda ks: unary_union([MultiPoint((np.asarray(S.parts[k].vertices) @ L.T)[:, :2]).convex_hull for k in ks]).convex_hull
+        have = [out(g) for g in grp]
+        one = out(src)
+        bx, by = float(s.bed_x), float(s.bed_y)
+        fits = lambda n: arrange_mod.pack(have + [one] * n, bx, by, gap) is not None
+        hi = int(bx * by / max(one.buffer(gap / 2).area, 1.0)) + 1
+        hi = min(hi, (256 - len(S.parts)) // max(len(src), 1))
+        lo = 0
+        while lo < hi:                       # the most copies that still fit
+            mid = (lo + hi + 1) // 2
+            if fits(mid):
+                lo = mid
+            else:
+                hi = mid - 1
+        count = lo
+        if count == 0:
+            raise ValueError(f"No room for another copy on the plate ({gap:.0f} mm apart, {why})")
+    else:
+        count = max(1, min(int(req.get("count") or 1), 100))
+    if len(S.parts) + count * len(src) > 256:
+        raise ValueError("That's too many parts on one plate (256 at most)")
+    olo, ohi = S.mesh.bounds
+    new, source = [], []
+    for c in range(count):
+        for k in src:
+            m = S.parts[k].copy()
+            m.metadata["name"] = (S.parts[k].metadata.get("name") or f"Part {k + 1}") + f" ({c + 2})"
+            m.apply_translation([(ohi[0] - olo[0] + 10) * (c + 1), 0, 0])
+            new.append(m)
+            source.append(k)
+    for k, m in enumerate(S.parts):
+        if not m.metadata.get("name"):
+            m.metadata["name"] = os.path.splitext(S.model_name or "model")[0] + ("" if len(S.parts) == 1 else f" {k + 1}")
+    S.parts = S.parts + new
+    S.mesh = trimesh.util.concatenate(S.parts)
+    r = arrange_model(req)
+    info = _use_parts(S.parts, S.model_name, S.model_path)
+    info.update(text=(f"Filled the plate: {count} more" if req.get("fill") else f"Pasted {count}") +
+                f" ({'copy' if count == 1 else 'copies'}). " + r["text"], source=source, added=len(new))
+    return info
 
 
 def arrange_model(req):
@@ -508,6 +656,17 @@ def _non_bambu_change(printer, change):
     return base
 
 
+def _second_prime_line(model, s):
+    """A second purge line next to the A1's own one at the front of the plate (back the other way)."""
+    x0, x1, y = (108.0, 158.0, 2.5) if model == "Bambu Lab A1" else (68.0, 118.0, -1.0)
+    w, h = 0.5, 0.3
+    e = (x1 - x0) * w * h / (math.pi * (s.filament_diameter / 2) ** 2) * s.flow
+    return ("; ArcLayer: second prime line, next to the printer's own\n"
+            "G90\nM83\nG1 Z1 F1200\n"
+            f"G1 X{x1:.1f} Y{y:.1f} F12000\nG1 Z{h:.2f} F1200\n"
+            f"G1 X{x0:.1f} E{e:.4f} F1500\nG1 Z1 F1200\n")
+
+
 def _render_builtin(text, builtin, preview, preview_tools, tool_settings, filaments, plate, printer=None, names=None):
     """Put the printer's own start and end G-code, rendered for this print, in place of the markers."""
     printer = printer or {}
@@ -526,6 +685,9 @@ def _render_builtin(text, builtin, preview, preview_tools, tool_settings, filame
     en, u2 = machine.render(builtin["end"], env)
     if u1 | u2:
         _job_log("Printer start/end G-code: unknown values set to 0: " + ", ".join(sorted(u1 | u2)))
+    model = builtin.get("printer_model") or printer.get("model", "")
+    if model in ("Bambu Lab A1", "Bambu Lab A1 mini") and getattr(tool_settings[0], "second_prime_line", True):
+        st = st.rstrip("\n") + "\n" + _second_prime_line(model, tool_settings[0])
     text = text.replace(START_MARK, st.strip("\n"), 1)
     i = text.rfind(bambu.END_MARK)
     return text[:i] + en.strip("\n") + text[i + len(bambu.END_MARK):]
@@ -621,6 +783,13 @@ def run_slice(req):
                         if k not in cal.overrides:
                             setattr(ts, k, max(getattr(ts, k), v))
             _job_log(f"Calibration: {cal.meta['name']} ({len(cal.steps)} steps). " + "; ".join(cal.notes))
+            if cal.color_changes:          # purge test: its own filament changes by height
+                if n_fil < 2:
+                    raise ValueError("The purge test needs two filaments of different colours: add a second "
+                                     "filament (+ next to Filament) and load it in the AMS")
+                h1, lh = float(s.first_layer_height), float(s.layer_height)
+                changes = [(max(1, int(round((z - h1) / lh)) + 2), t) for z, t in cal.color_changes]
+                part_tools = [0] * len(part_tools)
         requested = s.cone_angle
         auto = s.collision_avoidance == "lower_angle" and (cal is None or not cal.flat)
         limit = safe_angle(s)
@@ -738,7 +907,8 @@ def run_slice(req):
                     "thumb": (preview, ptools, [f["color"] for f in filaments]),
                     "process": process,
                     "builtin": printer.get("model") if (builtin and (printer.get("vendor") or "Bambu Lab") == "Bambu Lab")
-                    else None, "plate": plate, "model": printer.get("model")}
+                    else None, "plate": plate, "model": printer.get("model"),
+                    "vendor": printer.get("vendor") or "Bambu Lab"}
         S.job.update(state="done", progress=1.0, text="Slicing finished")
     except Exception as e:
         traceback.print_exc()
@@ -870,7 +1040,7 @@ def export(kind, ask=False, quick=False):
     ext = ".gcode" if kind == "gcode" else ".gcode.3mf"
     path = os.path.join(OUTPUT, base + ext)
     if ask:
-        types = ("G-code (*.gcode)",) if kind == "gcode" else ("Bambu print file (*.gcode.3mf;*.3mf)",)
+        types = ("Gcode file (*.gcode)", "All files (*.*)") if kind == "gcode" else ("Bambu print file (*.gcode.3mf;*.3mf)",)
         p = _dialog("save", OUTPUT, base + ext, types)
         if p is None:
             return None
@@ -879,13 +1049,15 @@ def export(kind, ask=False, quick=False):
                 path = p if p.lower().endswith(".gcode") else p + ".gcode"
             else:
                 path = p if p.lower().endswith(".3mf") else p + ".gcode.3mf"
-    text = bambu.quick_start(S.result["gcode"]) if quick else S.result["gcode"]
+    text, stats, fils = _queued_plates()
+    if quick:
+        text = bambu.quick_start(text)
     text = _post_process(text)
     if kind == "gcode":
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
     elif has_tpl:
-        bambu.write_3mf(S.result["template"], text, path, S.result.get("filaments"))
+        bambu.write_3mf(S.result["template"], text, path, fils)
     else:
         try:
             pv, pt, cols = S.result["thumb"]
@@ -894,8 +1066,61 @@ def export(kind, ask=False, quick=False):
             print("thumbnail:", e)
             thumb = None
         bambu.build_3mf(text, path, S.result["builtin"], float(S.result["settings"].nozzle_diameter),
-                        S.result.get("filaments"), S.result["stats"], thumb)
+                        fils, stats, thumb)
     return path
+
+
+# ------------------------------------------------------------------ plate queue: several plates in one print
+def _pause_gcode(s, vendor):
+    """Stop between two plates until you press resume on the printer (each firmware has its own way)."""
+    fl = (s.gcode_flavor or "").lower()
+    if vendor == "Bambu Lab" or fl == "bambu":
+        return "M400 U1 ; pause: take the print off, then press Resume on the printer screen"
+    if fl == "klipper":
+        return "PAUSE ; take the print off, then RESUME (Fluidd / Mainsail or the printer screen)"
+    if vendor == "Prusa" or "prusa" in vendor.lower():
+        return "M601 ; pause: take the print off, then resume on the printer"
+    return "M0 Remove the print, then continue ; Marlin: press the knob to go on"
+
+
+def _queued_plates():
+    """G-code, stats and filament use of the plate queue + the plate just sliced, one after another.
+    Without a queue: the sliced plate as it is."""
+    plates = S.queue + [{"name": S.model_name, "gcode": S.result["gcode"], "stats": S.result["stats"],
+                         "filaments": S.result.get("filaments") or [], "model": S.result.get("model")}]
+    if len(plates) == 1:
+        return S.result["gcode"], S.result["stats"], S.result.get("filaments")
+    bad = [q["name"] for q in plates if q["model"] != S.result.get("model")]
+    if bad:
+        raise ValueError(f"The queued plates were sliced for another printer ({', '.join(bad)}): slice them for "
+                         f"{S.result.get('model')} or clear the queue")
+    pause = _pause_gcode(S.result["settings"], S.result.get("vendor") or "")
+    parts = []
+    for i, q in enumerate(plates):
+        if i:
+            parts.append(f"\n; ===== ArcLayer plate queue: plate {i} of {len(plates)} is done =====\n"
+                         f"; Take the print off the plate, put the plate back, then resume: plate {i + 1} starts.\n"
+                         f"M400\n{pause}\n; ===== plate {i + 1}: {q['name']} =====\n")
+        parts.append(q["gcode"])
+    stats = dict(S.result["stats"])
+    for k in ("time_s", "filament_g", "filament_m", "cost"):
+        if k in stats:
+            stats[k] = sum(float(q["stats"].get(k, 0) or 0) for q in plates)
+    fils = {}
+    for q in plates:
+        for f in q["filaments"]:
+            key = f.get("slot", f.get("id"))
+            if key not in fils:
+                fils[key] = dict(f)
+            else:
+                for k in ("used_m", "used_g"):
+                    fils[key][k] = float(fils[key].get(k, 0) or 0) + float(f.get(k, 0) or 0)
+    return "\n".join(parts), stats, list(fils.values())
+
+
+def queue_info():
+    return {"plates": [{"name": q["name"], "time_s": q["stats"].get("time_s", 0), "filament_g": q["stats"].get("filament_g", 0)}
+                       for q in S.queue]}
 
 
 SEND_KEYS = ("bed_leveling", "timelapse", "flow_cali", "vibration_cali", "quick_start")
@@ -1084,7 +1309,7 @@ class Handler(BaseHTTPRequestHandler):
             return {**S.printer.status(), "cameras": S.cams.status(), "runout_events": S.runout.events[-5:],
                     "printers": _known_printers(),
                     "active": next((S.dev_names.get(s) for s, d in S.devices.items() if d is S.printer), None),
-                    "runout_cfg": _app_settings().get("runout") or {"mode": "pause", "order": [1, 2, 3, 4]}}
+                    "runout_cfg": _app_settings().get("runout") or RUNOUT_DEFAULT}
         if ep == "model":
             return {"name": S.model_name}
         if ep == "update":
@@ -1122,6 +1347,9 @@ class Handler(BaseHTTPRequestHandler):
     def api_post(self, ep):
         if ep == "model":
             name = urllib.parse.unquote(self.headers.get("X-Filename", "model.stl"))
+            if self.headers.get("X-Add") == "1":
+                pl = json.loads(urllib.parse.unquote(self.headers.get("X-Placement") or "{}") or "{}")
+                return add_model(name, self._body(), placement=pl)
             return load_model(name, self._body(), as_project=self.headers.get("X-Geometry-Only") != "1")
         if ep == "template":
             name = urllib.parse.unquote(self.headers.get("X-Filename", "template.gcode.3mf"))
@@ -1175,8 +1403,19 @@ class Handler(BaseHTTPRequestHandler):
             path = export(req.get("kind", "gcode"), ask=bool(req.get("ask")))
             return {"cancelled": True} if path is None else {"path": path}
         if ep == "open":
+            if req.get("kind") == "add":           # Import with a model on the plate: pick one or more to add
+                if WINDOW is None:
+                    return {"nodialog": True}
+                import webview
+                r = WINDOW.create_file_dialog(webview.FileDialog.OPEN, directory=_last_dir(), allow_multiple=True,
+                                              file_types=MODEL_TYPES)
+                return {"paths": list(r or [])}
             return open_dialog(req.get("kind", "project"))
         if ep == "open-path":
+            if req.get("add"):
+                info = add_model(os.path.basename(req["path"]), path=req["path"], placement=req.get("placement"))
+                _add_recent(req["path"])
+                return info
             return open_path(req["path"], as_project=not req.get("geometry_only"))
         if ep == "open-request":               # a second start of the app with a file
             with S.lock:
@@ -1187,6 +1426,41 @@ class Handler(BaseHTTPRequestHandler):
             return save_project(req)
         if ep == "model/refine":
             return refine_model()
+        if ep == "queue/add":                    # keep the sliced plate: it prints before the next one
+            if not S.result:
+                raise ValueError("Slice the plate first")
+            if len(S.queue) >= 20:
+                raise ValueError("20 plates at most in the queue")
+            S.queue.append({"name": os.path.splitext(S.model_name or "plate")[0], "gcode": S.result["gcode"],
+                            "stats": dict(S.result["stats"]), "filaments": [dict(f) for f in S.result.get("filaments") or []],
+                            "model": S.result.get("model")})
+            return queue_info()
+        if ep == "queue/remove":
+            i = int(req.get("index", -1))
+            if 0 <= i < len(S.queue):
+                S.queue.pop(i)
+            return queue_info()
+        if ep == "queue/clear":
+            S.queue.clear()
+            return queue_info()
+        if ep == "model/duplicate":
+            return duplicate_model(req)
+        if ep == "model/remove-part":           # one object off the plate (the others stay where they are)
+            k = int(req["part"])
+            if S.mesh is None or not 0 <= k < len(S.parts) or len(S.parts) < 2:
+                raise ValueError("Nothing to remove")
+            gone = S.parts[k].metadata.get("name") or f"Part {k + 1}"
+            for i, m in enumerate(S.parts):
+                if not m.metadata.get("name"):
+                    m.metadata["name"] = f"Part {i + 1}"
+            lo, hi = S.mesh.bounds
+            parts = S.parts[:k] + S.parts[k + 1:]
+            rest = trimesh.util.concatenate(parts) if len(parts) > 1 else parts[0]
+            rlo, rhi = rest.bounds
+            d = (rlo + rhi) / 2 - (lo + hi) / 2                # how far the middle moves (model coordinates)
+            info = _use_parts(parts, S.model_name, S.model_path)
+            info.update(removed=gone, plate_shift=(_linear(req.get("placement")) @ d)[:2].round(3).tolist())
+            return info
         if ep == "model/arrange":
             return arrange_model(req)
         if ep == "calibration/create":
@@ -1213,6 +1487,15 @@ class Handler(BaseHTTPRequestHandler):
             if not supporter.check(code):
                 return {"ok": False, "error": "That code doesn't look right. Copy it from your Ko-fi thank-you message."}
             _set_app_settings(supporter_code=code.upper())
+            return {"ok": True}
+        if ep == "open-printer-page":            # only the address set in that printer's own preset
+            u = urllib.parse.urlsplit(str(req.get("url") or ""))
+            p = profiles.list_all()["printer"].get(req.get("printer") or "") or {}
+            allowed = {urllib.parse.urlsplit(x if "://" in x else "http://" + x).hostname
+                       for x in (str(p.get("host") or "").strip(), str(p.get("web_url") or "").strip()) if x}
+            if u.scheme not in ("http", "https") or not u.hostname or u.hostname not in allowed:
+                raise ValueError("Save the printer's address first (Printer settings → Connection)")
+            webbrowser.open(u.geturl())
             return {"ok": True}
         if ep == "open-release":                 # only ever opens ArcLayer's own release page
             webbrowser.open(updates.status()["url"] if updates.status()["url"].startswith("https://github.com/" + updates.REPO)
@@ -1291,15 +1574,16 @@ class Handler(BaseHTTPRequestHandler):
             _set_app_settings(plate=req["plate"])
             return {"ok": True}
         if ep == "runout":
-            mode = req.get("mode", "pause")
+            mode = req.get("mode", "chain")
             if mode not in RUNOUT_MODES:
                 raise ValueError("Unknown runout mode")
-            order = parse_order(req.get("order")) if mode == "order" else \
+            order = parse_order(req.get("order")) if mode in ("order", "chain") else \
                 (_app_settings().get("runout") or {}).get("order") or [1, 2, 3, 4]
             _set_app_settings(runout={"mode": mode, "order": order})
             sent = False
-            if S.printer.connected:              # the printer's own auto refill is on only in "printer" mode
-                S.printer.set_auto_refill(mode == "printer")
+            if S.printer.connected and isinstance(S.printer, BambuPrinter):   # the printer's own auto refill
+                S.printer.set_auto_refill(mode in ("printer", "chain"))
+                S.runout.told.clear()
                 sent = True
             return {"ok": True, "order": order, "printer_told": sent}
         if ep == "camera/scan":
@@ -1330,7 +1614,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 # ------------------------------------------------------------------ when a spool runs out
-RUNOUT_MODES = ("pause", "printer", "order")
+RUNOUT_MODES = ("chain", "pause", "printer", "order")
+RUNOUT_DEFAULT = {"mode": "chain", "order": [1, 2, 3, 4]}
+REFILL_WAIT = 25          # chain mode: seconds the printer's own auto refill gets before the app steps in
 
 
 def parse_order(text):
@@ -1364,10 +1650,14 @@ def next_slot(order, current, trays, tried=()):
 
 class RunoutGuard:
     """Watches the printer. On a filament runout, in "order" mode, loads the next slot of the user's order
-    and resumes. Runs inside the app, so the app must be open (it can be minimised) during the print."""
+    and resumes. "chain" mode: the printer's own auto refill first (same filament); if the printer still stops,
+    the next slot of the order; if there is none, the printer waits for you.
+    Runs inside the app, so the app must be open (it can be minimised) during the print."""
 
     def __init__(self):
         self.handled = {}
+        self.seen = {}                 # serial -> when the current runout pause was first seen (chain mode)
+        self.told = {}                 # serial -> auto refill on/off last sent to that printer
         self.events = []               # [{"time", "text"}] for the Device tab
 
     def note(self, text):
@@ -1388,8 +1678,16 @@ class RunoutGuard:
             self.tick_one(serial, p)
 
     def tick_one(self, serial, p):
-        cfg = _app_settings().get("runout") or {}
-        if cfg.get("mode") != "order" or not p.connected:
+        cfg = _app_settings().get("runout") or RUNOUT_DEFAULT
+        mode = cfg.get("mode")
+        if not p.connected or not isinstance(p, BambuPrinter):
+            self.told.pop(serial, None)
+            return
+        refill = mode in ("printer", "chain")
+        if self.told.get(serial) != refill:          # the printer's auto refill follows the mode (also after connecting)
+            p.set_auto_refill(refill)
+            self.told[serial] = refill
+        if mode not in ("order", "chain"):
             return
         who = f"{S.dev_names.get(serial)}: " if len(S.devices) > 1 and S.dev_names.get(serial) else ""
         say = lambda text: self.note(who + text)
@@ -1397,10 +1695,16 @@ class RunoutGuard:
         if not st.get("runout") or st.get("gcode_state") not in ("PAUSE", "FAILED"):
             if not st.get("runout"):
                 self.handled.pop(serial, None)
+            self.seen.pop(serial, None)
             return
         key = (st.get("print_error"), st.get("subtask_name"), st.get("layer_num"))
         if key == self.handled.get(serial):
             return
+        if mode == "chain":                          # give the printer's own auto refill its chance first
+            first = self.seen.setdefault(serial, time.time())
+            if time.time() - first < REFILL_WAIT:
+                return
+            say("The printer's auto refill found no spool with the same filament: using your slot order.")
         self.handled[serial] = key
         cur = st.get("tray_now", 255)
         order = cfg.get("order") or []

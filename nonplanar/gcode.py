@@ -845,6 +845,11 @@ def write_gcode(layers, s, tf, start=None, end=None, log=print, progress=None,
             if calib is not None:
                 sp = calib.speed(p, L.zp, L.thickness, sp, n)
                 p.flow *= calib.flow(p)
+                dz = calib.zshift(p, n)
+                if dz:                                # Z offset test: same plastic, nozzle higher or lower
+                    q = pre[0].copy()
+                    q[:, 2] += dz
+                    pre, plan = (q, *pre[1:]), None
             if p.gcode:
                 for line in p.gcode.splitlines():
                     w.emit(line)
