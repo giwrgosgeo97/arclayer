@@ -14,7 +14,7 @@ import subprocess
 import sys
 import zipfile
 
-VERSION = "0.8.9"
+VERSION = "0.8.10"
 ROOT = os.path.dirname(os.path.abspath(__file__))
 INST = os.path.join(ROOT, "installer")
 BUILD = os.path.join(ROOT, "build")

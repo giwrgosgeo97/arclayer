@@ -100,9 +100,9 @@ export const HELP = [
     go: [['Device tab', 'device']] },
   { id: 'runout', t: 'When a spool runs out (AMS)',
     q: 'runout run out empty spool next slot ams switch order backup refill',
-    a: `Device → AMS lite → <b>When a spool runs out</b>: <i>Pause</i> (Bambu's default), <i>Printer's auto refill</i>
-      (same filament, the printer picks the slot) or <i>Switch slots in my order</i>: tap the slots in the order you
-      want (e.g. 1 → 3 → 4 → 2) and Save. The app must stay open for "my order".`,
+    a: `Device → AMS lite → <b>When a spool runs out</b>: <i>Printer's auto refill</i> (same filament, the printer
+      picks the slot), <i>Switch slots in my order</i> (tap the slots in the order you want, e.g. 1 → 3 → 4 → 2, and
+      Save; the app must stay open) or <i>Pause and wait for me</i>.`,
     go: [['Device tab', 'device']] },
   { id: 'multi', t: 'Multicolour / several filaments',
     q: 'multicolor multicolour multi color colours filaments ams slots paint two colors change filament',
@@ -152,11 +152,6 @@ export const HELP = [
     a: `Built-in presets always stay as they came, so you can go back to them. Saving changes to one makes <b>your own
       preset</b> with the name you choose (it appears under your presets). Your own presets save as they are.
       Printer connection details (IP, serial, access code, address) are the exception: they save into any preset.` },
-  { id: 'runout', t: 'What happens when a spool runs out?',
-    q: 'runout run out spool empty filament end refill auto refill backup switch slot order pause',
-    a: `Device → <b>When a spool runs out</b>. The default: first the printer's own <b>auto refill</b> (another slot with
-      the same filament); if it has none, ArcLayer switches to the next slot in <b>your order</b> and resumes; if none is
-      left, the printer pauses for you. Keep ArcLayer open for the second step (it can be minimised).` },
   { id: 'seam', t: 'Hide the seam',
     q: 'seam zit line visible start stop blob hide invisible corner',
     a: `Process → Quality → <b>Seam position: Hidden</b> (the default) puts the seam in an inside corner, where the plastic

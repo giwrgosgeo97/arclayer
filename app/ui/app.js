@@ -2104,7 +2104,6 @@ $('#live-cam').onchange = (e) => liveCam(e.target.value);
 
 // ------------------------------------------------------------------ when a spool runs out
 const RUNOUT_NOTES = {
-  chain: 'First the printer’s own auto refill (another slot with the same filament). If it has none, the app switches to the next slot in your order and resumes, whatever filament is in it. If no slot is left, the printer pauses and waits for you. Keep the app open for the second step (it can be minimised).',
   pause: 'The printer pauses and waits for you to load filament (Bambu\'s default).',
   printer: 'The printer switches by itself to another slot with the same filament (same type and colour). It picks the slot; this works even with the app closed.',
   order: 'The app switches to the next slot in your order and resumes, whatever filament is in it (keep the app open, it can be minimised). Slots after the last one in your order are not used. Use the same type of filament: the temperature stays the same.',
@@ -2134,10 +2133,10 @@ function syncRunoutPick() {
   renderRunoutSlots();
 }
 function showRunout(cfg) {
-  $('#runout-mode').value = cfg.mode || 'chain';
+  $('#runout-mode').value = ['printer', 'order', 'pause'].includes(cfg.mode) ? cfg.mode : 'printer';
   runoutPick = [...(cfg.order || [1, 2, 3, 4])];
   syncRunoutPick();
-  $('#runout-order-row').classList.toggle('hidden', !['order', 'chain'].includes($('#runout-mode').value));
+  $('#runout-order-row').classList.toggle('hidden', $('#runout-mode').value !== 'order');
   $('#runout-note').textContent = RUNOUT_NOTES[$('#runout-mode').value];
 }
 async function saveRunout() {
@@ -2145,8 +2144,7 @@ async function saveRunout() {
   try {
     const r = await api('runout', { mode, order: $('#runout-order').value });
     showRunout({ mode, order: r.order });
-    toast(mode === 'order' ? `Runout order saved: ${r.order.join(' > ')}` : mode === 'chain' ? `Auto refill, then ${r.order.join(' > ')}, then pause`
-      : mode === 'printer' ? 'Printer auto refill on' : 'The printer will pause on a runout');
+    toast(mode === 'order' ? `Runout order saved: ${r.order.join(' > ')}` : mode === 'printer' ? 'Printer auto refill on' : 'The printer will pause on a runout');
     if (!r.printer_told) toast('Connect to the printer so it gets the setting too', true);
   } catch (e) { toast(e.message, true); }
 }

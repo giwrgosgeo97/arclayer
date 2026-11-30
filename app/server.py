@@ -1380,7 +1380,7 @@ class Handler(BaseHTTPRequestHandler):
             return {**S.printer.status(), "cameras": S.cams.status(), "runout_events": S.runout.events[-5:],
                     "printers": _known_printers(),
                     "active": next((S.dev_names.get(s) for s, d in S.devices.items() if d is S.printer), None),
-                    "runout_cfg": _app_settings().get("runout") or RUNOUT_DEFAULT}
+                    "runout_cfg": _runout_cfg()}
         if ep == "model":
             return {"name": S.model_name}
         if ep == "update":
@@ -1644,15 +1644,15 @@ class Handler(BaseHTTPRequestHandler):
             _set_app_settings(plate=req["plate"])
             return {"ok": True}
         if ep == "runout":
-            mode = req.get("mode", "chain")
+            mode = req.get("mode", "printer")
             if mode not in RUNOUT_MODES:
                 raise ValueError("Unknown runout mode")
-            order = parse_order(req.get("order")) if mode in ("order", "chain") else \
+            order = parse_order(req.get("order")) if mode == "order" else \
                 (_app_settings().get("runout") or {}).get("order") or [1, 2, 3, 4]
             _set_app_settings(runout={"mode": mode, "order": order})
             sent = False
             if S.printer.connected and isinstance(S.printer, BambuPrinter):   # the printer's own auto refill
-                S.printer.set_auto_refill(mode in ("printer", "chain"))
+                S.printer.set_auto_refill(mode == "printer")
                 S.runout.told.clear()
                 sent = True
             return {"ok": True, "order": order, "printer_told": sent}
@@ -1684,9 +1684,16 @@ class Handler(BaseHTTPRequestHandler):
 
 
 # ------------------------------------------------------------------ when a spool runs out
-RUNOUT_MODES = ("chain", "pause", "printer", "order")
-RUNOUT_DEFAULT = {"mode": "chain", "order": [1, 2, 3, 4]}
-REFILL_WAIT = 25          # chain mode: seconds the printer's own auto refill gets before the app steps in
+RUNOUT_MODES = ("printer", "order", "pause")
+RUNOUT_DEFAULT = {"mode": "printer", "order": [1, 2, 3, 4]}
+
+
+def _runout_cfg():
+    """The saved runout choice; the combined "chain" mode of 0.8.7-0.8.9 is now the printer's auto refill."""
+    cfg = dict(_app_settings().get("runout") or RUNOUT_DEFAULT)
+    if cfg.get("mode") not in RUNOUT_MODES:
+        cfg["mode"] = "printer"
+    return cfg
 
 
 def parse_order(text):
@@ -1720,13 +1727,12 @@ def next_slot(order, current, trays, tried=()):
 
 class RunoutGuard:
     """Watches the printer. On a filament runout, in "order" mode, loads the next slot of the user's order
-    and resumes. "chain" mode: the printer's own auto refill first (same filament); if the printer still stops,
+    and resumes. "printer" mode: the printer's own auto refill (same filament), switched on in the printer.
     the next slot of the order; if there is none, the printer waits for you.
     Runs inside the app, so the app must be open (it can be minimised) during the print."""
 
     def __init__(self):
         self.handled = {}
-        self.seen = {}                 # serial -> when the current runout pause was first seen (chain mode)
         self.told = {}                 # serial -> auto refill on/off last sent to that printer
         self.events = []               # [{"time", "text"}] for the Device tab
 
@@ -1748,16 +1754,16 @@ class RunoutGuard:
             self.tick_one(serial, p)
 
     def tick_one(self, serial, p):
-        cfg = _app_settings().get("runout") or RUNOUT_DEFAULT
+        cfg = _runout_cfg()
         mode = cfg.get("mode")
         if not p.connected or not isinstance(p, BambuPrinter):
             self.told.pop(serial, None)
             return
-        refill = mode in ("printer", "chain")
+        refill = mode == "printer"
         if self.told.get(serial) != refill:          # the printer's auto refill follows the mode (also after connecting)
             p.set_auto_refill(refill)
             self.told[serial] = refill
-        if mode not in ("order", "chain"):
+        if mode != "order":
             return
         who = f"{S.dev_names.get(serial)}: " if len(S.devices) > 1 and S.dev_names.get(serial) else ""
         say = lambda text: self.note(who + text)
@@ -1765,16 +1771,10 @@ class RunoutGuard:
         if not st.get("runout") or st.get("gcode_state") not in ("PAUSE", "FAILED"):
             if not st.get("runout"):
                 self.handled.pop(serial, None)
-            self.seen.pop(serial, None)
             return
         key = (st.get("print_error"), st.get("subtask_name"), st.get("layer_num"))
         if key == self.handled.get(serial):
             return
-        if mode == "chain":                          # give the printer's own auto refill its chance first
-            first = self.seen.setdefault(serial, time.time())
-            if time.time() - first < REFILL_WAIT:
-                return
-            say("The printer's auto refill found no spool with the same filament: using your slot order.")
         self.handled[serial] = key
         cur = st.get("tray_now", 255)
         order = cfg.get("order") or []
