@@ -835,7 +835,10 @@ function setPartTool(k, tool) {
   for (const i of ks) S.partTools[i] = tool;
   updateModelColors(); renderObjects(); markStale();
 }
-function selectPart(k) { S.selPart = k; updateModelColors(); renderObjects(); }
+function selectPart(k) {
+  S.selPart = k; updateModelColors(); renderObjects();
+  if (T.tool) { tc.detach(); setToolGizmo(); renderToolPanel(); }
+}
 function renderObjects() {
   const box = $('#objects');
   box.classList.toggle('hidden', !S.model || !!S.calib);   // a calibration print is one object to you
@@ -2280,11 +2283,31 @@ scene.add(tc);
 let drag0 = null;
 tc.addEventListener('dragging-changed', (e) => {
   controls.enabled = !e.value;
-  if (e.value) drag0 = { rot: +S.placement.rot || 0, orient: (S.placement.orient || ID3).slice() };
-  else { drag0 = null; pivot.quaternion.identity(); placePivot(); markStale(); renderToolPanel(); }
+  if (e.value) {
+    drag0 = { rot: +S.placement.rot || 0, orient: (S.placement.orient || ID3).slice(), obj: objMode(), at: pivot.position.clone() };
+    return;
+  }
+  const d = drag0; drag0 = null;
+  if (d && d.obj) {                         // one object: send the change, the preview stays until it's back
+    const q = pivot.quaternion.clone(), at = pivot.position.clone();
+    pivot.quaternion.identity();
+    if (T.tool === 'move') commitObj(ID3, [at.x - d.at.x, at.y - d.at.y]);
+    else commitObj(m3(new THREE.Matrix4().makeRotationFromQuaternion(q)));
+    return;
+  }
+  pivot.quaternion.identity(); placePivot(); markStale(); renderToolPanel();
 });
 tc.addEventListener('objectChange', () => {
   if (!drag0) return;
+  if (drag0.obj) {
+    const c = drag0.at;
+    const W = T.tool === 'move'
+      ? new THREE.Matrix4().makeTranslation(pivot.position.x - c.x, pivot.position.y - c.y, 0)
+      : new THREE.Matrix4().makeTranslation(c.x, c.y, c.z).multiply(new THREE.Matrix4().makeRotationFromQuaternion(pivot.quaternion))
+        .multiply(new THREE.Matrix4().makeTranslation(-c.x, -c.y, -c.z));
+    previewObj(W);
+    return;
+  }
   if (T.tool === 'move') {
     S.placement.x = +pivot.position.x.toFixed(2); S.placement.y = +pivot.position.y.toFixed(2);
   } else if (T.tool === 'rotate') {
@@ -2296,13 +2319,59 @@ tc.addEventListener('objectChange', () => {
   syncPlacementInputs(); updateModel(); updatePanelValues();
 });
 function modelBox() { return modelMesh ? new THREE.Box3().setFromObject(modelMesh) : null; }
+// one object selected (of several): move / rotate / scale / lay on face change only that object
+const objMode = () => !!modelMesh && S.selPart >= 0 && S.parts.length > 1 && !S.calib;
+const selMesh = () => modelMesh?.children.find((m) => m.userData.part === S.selPart);
+function objBox() { const m = selMesh(); return m ? new THREE.Box3().setFromObject(m) : null; }
 function placePivot() {
-  const b = modelBox();
+  const b = objMode() ? objBox() : modelBox();
   if (!b) return;
   const c = b.getCenter(new THREE.Vector3());
-  pivot.position.set(+S.placement.x, +S.placement.y, T.tool === 'rotate' ? c.z : 0);
+  if (objMode()) pivot.position.set(c.x, c.y, T.tool === 'rotate' ? c.z : 0);
+  else pivot.position.set(+S.placement.x, +S.placement.y, T.tool === 'rotate' ? c.z : 0);
   pivot.updateMatrixWorld(true);
 }
+// live preview while dragging one object: W is the change in plate coordinates
+function previewObj(W) {
+  const m = selMesh();
+  if (!m) return;
+  const M = modelMesh.matrixWorld;
+  m.matrixAutoUpdate = false;
+  m.matrix.copy(M.clone().invert().multiply(W).multiply(M));
+  m.matrixWorldNeedsUpdate = true;
+  wake();
+}
+// send the change to the app: the object's own shape changes, the others stay where they are
+let objBusy = false;
+async function commitObj(A, offset = [0, 0], what = '') {
+  if (!objMode() || objBusy) return;
+  objBusy = true;
+  const model = S.model, k = S.selPart;
+  try {
+    const r = await api('model/transform-part', { part: k, A, offset, placement: placementReq() });
+    if (S.model !== model) return;
+    for (const m of modelMesh.children) {
+      const p = r.parts[m.userData.part];
+      m.matrixAutoUpdate = true; m.matrix.identity(); m.position.set(0, 0, 0); m.quaternion.identity(); m.scale.set(1, 1, 1);
+      if (!p) continue;
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(b64(p.tris, Float32Array), 3));
+      g.computeVertexNormals();
+      m.geometry.dispose(); m.geometry = g;
+    }
+    model.faces = r.faces; model.size = r.size;
+    S.placement.x = num(+S.placement.x + r.plate_shift[0], 3); S.placement.y = num(+S.placement.y + r.plate_shift[1], 3);
+    if (T.faces) { buildFaces(); drawPaint(); }
+    S.dirty = true;
+    syncPlacementInputs(); updateModel(); placePivot(); markStale(); renderToolPanel(); reportState();
+    if (what) toast(what);
+  } catch (e) {
+    for (const m of modelMesh.children) { m.matrixAutoUpdate = true; m.matrix.identity(); }
+    updateModel(); toast(e.message, true);
+  } finally { objBusy = false; }
+}
+const m3 = (M4) => { const e = M4.elements; return [e[0], e[4], e[8], e[1], e[5], e[9], e[2], e[6], e[10]]; };   // row-major 3x3
+const objName = () => S.parts[S.selPart]?.name || 'the object';
 
 // per-model face data for painting and lay-on-face (local coordinates, all parts in one list)
 function modelChanged() {
@@ -2416,6 +2485,10 @@ function coplanar(g) {
 }
 function layOnFace(g) {
   const n = new THREE.Vector3(T.faces.nor[g * 3], T.faces.nor[g * 3 + 1], T.faces.nor[g * 3 + 2]).applyMatrix4(rotMat(S.placement)).normalize();
+  if (objMode()) {
+    const R = new THREE.Matrix4().makeRotationFromQuaternion(new THREE.Quaternion().setFromUnitVectors(n, new THREE.Vector3(0, 0, -1)));
+    return commitObj(m3(R), [0, 0], `Laid ${objName()} on that face`);
+  }
   rotateWorld(new THREE.Matrix4().makeRotationFromQuaternion(new THREE.Quaternion().setFromUnitVectors(n, new THREE.Vector3(0, 0, -1))));
   updateModel(); markStale(); placePivot();
   toast('Laid on that face');
@@ -2470,12 +2543,8 @@ function showBrush(hit) {
   brushRing.visible = true;
 }
 
-function setTool(t) {
-  if (t && (!S.model || S.view !== 'prepare')) return;
-  if (t === T.tool) t = null;
-  T.tool = t;
-  $$('#gizmo-bar button').forEach((b) => b.classList.toggle('on', b.dataset.tool === t));
-  tc.detach();
+function setToolGizmo() {
+  const t = T.tool;
   if (t === 'move' || t === 'rotate') {
     placePivot();
     pivot.quaternion.identity();
@@ -2484,6 +2553,14 @@ function setTool(t) {
     tc.showZ = t === 'rotate';
     tc.attach(pivot);
   }
+}
+function setTool(t) {
+  if (t && (!S.model || S.view !== 'prepare')) return;
+  if (t === T.tool) t = null;
+  T.tool = t;
+  $$('#gizmo-bar button').forEach((b) => b.classList.toggle('on', b.dataset.tool === t));
+  tc.detach();
+  setToolGizmo();
   brushRing.visible = false;
   drawFlatHighlight(null);
   if (t === 'paint' && !S.model.refined) refineForPaint();
@@ -2533,13 +2610,58 @@ function renderToolPanel() {
   const keys = { move: 'M', rotate: 'R', scale: 'S', layflat: 'F', paint: 'L' };
   const titles = { move: 'Move', rotate: 'Rotate', scale: 'Scale', layflat: 'Lay on face', paint: 'Paint support' };
   P.innerHTML = '';
-  P.append(el('h4', {}, titles[T.tool], el('kbd', {}, keys[T.tool])));
+  const one = objMode() && ['move', 'rotate', 'scale', 'layflat'].includes(T.tool);
+  P.append(el('h4', {}, titles[T.tool] + (one ? ` · ${objName()}` : ''), el('kbd', {}, keys[T.tool])));
   const field = (k, v, step, onchange) => el('input', { type: 'number', step, value: v, 'data-k': k, onchange: (e) => onchange(+e.target.value) });
   const ax = (a) => el('span', { class: 'ax ' + a }, a.toUpperCase());
+  const scope = () => P.append(el('div', { class: 'note' }, one
+    ? 'Only the selected object changes. Click an empty spot on the plate to work on the whole plate.'
+    : (S.parts.length > 1 && !S.calib ? 'The whole plate changes. Click an object to change only that one.' : '')));
+  if (one && T.tool === 'move') {
+    const b = objBox(), c = b.getCenter(new THREE.Vector3());
+    for (const a of ['x', 'y']) P.append(el('div', { class: 'grow two' }, ax(a), field(a, num(c[a]), 1, (v) => {
+      const now = objBox().getCenter(new THREE.Vector3())[a];
+      commitObj(ID3, a === 'x' ? [v - now, 0] : [0, v - now]);
+    })));
+    P.append(el('div', { class: 'note' }, 'Drag the arrows, or type where its middle goes (mm on the plate).'));
+    scope();
+    return;
+  }
+  if (one && T.tool === 'rotate') {
+    const turn = (axis, a) => commitObj(m3(new THREE.Matrix4().makeRotationAxis(axis, deg(a))));
+    const X = new THREE.Vector3(1, 0, 0), Y = new THREE.Vector3(0, 1, 0), Z = new THREE.Vector3(0, 0, 1);
+    P.append(el('div', { class: 'grow' }, ax('x'), el('span', {}, 'Turn'), el('button', { class: 'sm', onclick: () => turn(X, -90) }, '−90°'), el('button', { class: 'sm', onclick: () => turn(X, 90) }, '+90°')));
+    P.append(el('div', { class: 'grow' }, ax('y'), el('span', {}, 'Turn'), el('button', { class: 'sm', onclick: () => turn(Y, -90) }, '−90°'), el('button', { class: 'sm', onclick: () => turn(Y, 90) }, '+90°')));
+    P.append(el('div', { class: 'grow' }, ax('z'), el('span', {}, 'Turn'), el('button', { class: 'sm', onclick: () => turn(Z, -45) }, '−45°'), el('button', { class: 'sm', onclick: () => turn(Z, 45) }, '+45°')));
+    P.append(el('div', { class: 'grow two' }, el('span', {}, 'Z by °'), field('turnz', 0, 5, (v) => { if (v) turn(Z, v); })));
+    P.append(el('div', { class: 'note' }, 'Drag a ring on the plate (5° steps), or type an angle to turn it by. It stays on the plate.'));
+    scope();
+    return;
+  }
+  if (one && T.tool === 'scale') {
+    const s = objBox().getSize(new THREE.Vector3());
+    if (T.keep === undefined) T.keep = true;
+    P.append(el('div', { class: 'grow two' }, el('span', {}, 'Scale by %'), field('scaleby', 100, 5, (v) => {
+      if (v > 0 && v !== 100) commitObj([v / 100, 0, 0, 0, v / 100, 0, 0, 0, v / 100], [0, 0], `${objName()} scaled to ${v} %`);
+    })));
+    for (const a of ['x', 'y', 'z']) P.append(el('div', { class: 'grow two' }, ax(a), field('s' + a, num(s[a], 2), 1, (v) => {
+      const now = objBox().getSize(new THREE.Vector3())[a];
+      if (!(v > 0 && now > 0)) return;
+      const f = v / now;
+      const d = T.keep ? [f, f, f] : ['x', 'y', 'z'].map((b) => (b === a ? f : 1));
+      commitObj([d[0], 0, 0, 0, d[1], 0, 0, 0, d[2]]);
+    })));
+    const keep = el('input', { type: 'checkbox', checked: T.keep, onchange: (e) => { T.keep = e.target.checked; } });
+    P.append(el('label', { class: 'grow', style: 'grid-template-columns:auto 1fr' }, keep, el('span', {}, 'Keep proportions')));
+    P.append(el('div', { class: 'note' }, 'Size in mm on the plate. Untick Keep proportions to stretch one direction only.'));
+    scope();
+    return;
+  }
   if (T.tool === 'move') {
     for (const a of ['x', 'y']) P.append(el('div', { class: 'grow two' }, ax(a), field(a, num(S.placement[a]), 1, (v) => { S.placement[a] = v; changed(); })));
     P.append(el('div', { class: 'gbtns' }, el('button', { class: 'sm', onclick: () => $('#btn-center').click() }, '⌖ Center on plate')));
     P.append(el('div', { class: 'note' }, 'Drag the red / green arrows on the plate, or type a position (mm, centre of the model).'));
+    scope();
   }
   if (T.tool === 'rotate') {
     const turn = (axis, a) => { rotateWorld(new THREE.Matrix4().makeRotationAxis(axis, deg(a))); changed(); };
@@ -2549,6 +2671,7 @@ function renderToolPanel() {
     P.append(el('div', { class: 'grow two' }, ax('z'), field('rot', num(S.placement.rot, 1), 5, (v) => { S.placement.rot = v; changed(); })));
     P.append(el('div', { class: 'gbtns' }, el('button', { class: 'sm', onclick: () => { S.placement.orient = ID3.slice(); S.placement.rot = 0; changed(); } }, '↺ Reset rotation')));
     P.append(el('div', { class: 'note' }, 'Drag a ring on the plate (5° steps). The model always sits on the plate.'));
+    scope();
   }
   if (T.tool === 'scale') {
     const s = sizeNow();
@@ -2559,10 +2682,12 @@ function renderToolPanel() {
     })));
     P.append(el('div', { class: 'gbtns' }, el('button', { class: 'sm', onclick: () => { S.placement.scale = 100; changed(); } }, '↺ 100 %')));
     P.append(el('div', { class: 'note' }, 'Size in mm. Scaling keeps the proportions.'));
+    scope();
   }
   if (T.tool === 'layflat') {
     P.append(el('div', { class: 'note', style: 'margin-top:0' }, 'Move over the model: the flat face under the mouse lights up. Click it to put that face down on the plate.'));
-    P.append(el('div', { class: 'gbtns' }, el('button', { class: 'sm', onclick: () => { S.placement.orient = ID3.slice(); changed(); } }, '↺ Original orientation')));
+    if (!one) P.append(el('div', { class: 'gbtns' }, el('button', { class: 'sm', onclick: () => { S.placement.orient = ID3.slice(); changed(); } }, '↺ Original orientation')));
+    scope();
   }
   if (T.tool === 'paint') {
     const seg = el('div', { class: 'seg' });

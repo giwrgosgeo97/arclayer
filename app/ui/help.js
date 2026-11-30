@@ -129,11 +129,13 @@ export const HELP = [
       down on the plate. The objects keep the rotation and scale of the model. If they don't fit, nothing is moved.`,
     go: [['Arrange now', 'arrange'], ['Print sequence setting', 'sequence']] },
   { id: 'several', t: 'Several models on one plate, copy / paste, fill the plate',
-    q: 'several multiple many models stl add second another drag drop copy paste duplicate clone fill plate bed delete remove one object',
+    q: 'several multiple many models stl add second another drag drop copy paste duplicate clone fill plate bed delete remove one object rotate scale each object single own size turn',
     a: `Drop more models on the plate (or <b>Import</b>): with a model already there, the new one is <b>added</b> next to it
       and the plate is arranged. Select an object (click it, or in the Objects list) and press <b>Ctrl+C</b> then
       <b>Ctrl+V</b> (or ⧉ Copy) for a copy. <b>▦ Fill plate</b> adds as many copies of the selected object as fit (nothing
-      selected: of everything on the plate). <b>Delete</b> (or ✕) removes the selected object only.`,
+      selected: of everything on the plate). <b>Delete</b> (or ✕) removes the selected object only.<br>
+      <b>Move, Rotate, Scale and Lay on face work on the selected object only</b> (its name shows in the tool's title);
+      click an empty spot on the plate to change the whole plate again.`,
     go: [['Arrange now', 'arrange']] },
   { id: 'queue', t: 'Print several plates one after another (plate queue)',
     q: 'plates several plate queue second plate next plate batch print in a row merge plates pause remove print continue',

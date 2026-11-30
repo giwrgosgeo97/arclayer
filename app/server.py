@@ -108,6 +108,7 @@ class State:
         self.mesh = None
         self.parts = []              # separate parts (for colours), same coordinates as mesh
         self.calib = None            # nonplanar.calibration.Calib when a calibration print is loaded
+        self.last_shift = np.zeros(3)   # how far _use_parts moved the model to centre it (model coordinates)
         self.job = {"state": "idle", "progress": 0, "text": "", "log": [], "error": None}
         self.result = None           # {"gcode", "preview_json", "stats", "collision", "template"}
         self.printer = BambuPrinter()        # the printer the Device tab shows and sends to
@@ -196,6 +197,58 @@ def _name_parts(parts, name):
         m.metadata["name"] = base if len(parts) == 1 else f"{base} {k + 1}"
 
 
+def _plate_centre(parts, L):
+    """Middle of the plate's bounding box (X/Y) after the plate rotation and scale: placement puts it at x/y."""
+    v = np.vstack([np.asarray(m.vertices) for m in parts]) @ L.T
+    return (v.min(0) + v.max(0))[:2] / 2
+
+
+def _plate_shift(c0, L):
+    """How far the plate's x/y must move so the objects that weren't changed stay where they are on the plate
+    (the plate's middle moved from c0, and _use_parts re-centred the model by S.last_shift)."""
+    c1 = _plate_centre(S.parts, L)
+    return (c1 - c0 - (L @ S.last_shift)[:2]).round(4).tolist()
+
+
+def transform_part(req):
+    """Move, turn or scale one object (the part and the parts touching it) without changing the others.
+    A: 3x3 (row-major) in plate directions, about the object's middle at its lowest point; offset: mm on the
+    plate. The change goes into the object's own mesh; the object stays at the same height (on the plate)."""
+    if S.mesh is None or S.calib is not None:
+        raise ValueError("Nothing to change")
+    k = int(req["part"])
+    if not 0 <= k < len(S.parts):
+        raise ValueError("No such object")
+    L = _linear(req.get("placement"))
+    Li = np.linalg.inv(L)
+    grp, _ = arrange_mod.groups(S.parts, L)
+    members = next(g for g in grp if k in g)
+    A = np.asarray(req.get("A") or np.eye(3).ravel(), float).reshape(3, 3)
+    if not np.all(np.isfinite(A)) or abs(np.linalg.det(A)) < 1e-6:
+        raise ValueError("That would make the object flat")
+    off = np.array([*(float(x) for x in (req.get("offset") or [0, 0])[:2]), 0.0])
+    c0 = _plate_centre(S.parts, L)
+    q = np.vstack([np.asarray(S.parts[i].vertices) for i in members]) @ L.T
+    piv = np.array([(q[:, 0].min() + q[:, 0].max()) / 2, (q[:, 1].min() + q[:, 1].max()) / 2, q[:, 2].min()])
+    new = []
+    for i in members:
+        v = (np.asarray(S.parts[i].vertices) @ L.T - piv) @ A.T + piv + off
+        new.append(v)
+    allv = np.vstack(new)
+    lo, hi = allv.min(0), allv.max(0)
+    fix = np.array([piv[0] + off[0] - (lo[0] + hi[0]) / 2, piv[1] + off[1] - (lo[1] + hi[1]) / 2, piv[2] - lo[2]])
+    for i, v in zip(members, new):
+        v += fix                                       # same middle and height as before: it stays on the plate
+        m = S.parts[i].copy()
+        m.vertices = v @ Li.T
+        if np.linalg.det(A) < 0:                       # a mirror turns the faces inside out: turn them back
+            m.invert()
+        S.parts[i] = m
+    info = _use_parts(S.parts, S.model_name, S.model_path)
+    info.update(plate_shift=_plate_shift(c0, L), members=members)
+    return info
+
+
 def add_model(name, data=None, path=None, placement=None):
     """Put another model on the plate next to the one already there (its parts join the plate's parts).
     The plate's scale and rotation apply to every part, so the new parts get the inverse first:
@@ -252,6 +305,7 @@ def _use_parts(parts, shown, path=None):
     mesh.apply_translation(shift)
     for m in parts:
         m.apply_translation(shift)
+    S.last_shift = np.asarray(shift, float)
     S.model_path, S.model_name, S.mesh, S.parts, S.result = path, shown, mesh, parts, None
     base = os.path.splitext(shown)[0]
     return {"name": shown, "file": os.path.basename(path) if path else shown, "faces": int(len(mesh.faces)),
@@ -1470,14 +1524,13 @@ class Handler(BaseHTTPRequestHandler):
             for i, m in enumerate(S.parts):
                 if not m.metadata.get("name"):
                     m.metadata["name"] = f"Part {i + 1}"
-            lo, hi = S.mesh.bounds
-            parts = S.parts[:k] + S.parts[k + 1:]
-            rest = trimesh.util.concatenate(parts) if len(parts) > 1 else parts[0]
-            rlo, rhi = rest.bounds
-            d = (rlo + rhi) / 2 - (lo + hi) / 2                # how far the middle moves (model coordinates)
-            info = _use_parts(parts, S.model_name, S.model_path)
-            info.update(removed=gone, plate_shift=(_linear(req.get("placement")) @ d)[:2].round(3).tolist())
+            L = _linear(req.get("placement"))
+            c0 = _plate_centre(S.parts, L)
+            info = _use_parts(S.parts[:k] + S.parts[k + 1:], S.model_name, S.model_path)
+            info.update(removed=gone, plate_shift=_plate_shift(c0, L))
             return info
+        if ep == "model/transform-part":
+            return transform_part(req)
         if ep == "model/arrange":
             return arrange_model(req)
         if ep == "calibration/create":
