@@ -852,6 +852,9 @@ function renderObjects() {
     box.append(el('div', { class: 'part' + (k === S.selPart ? ' sel' : ''), onclick: () => selectPart(k === S.selPart ? -1 : k) },
       swatchEl(S.partTools[k] ?? 0), el('span', { class: 'n', title: `${p.faces.toLocaleString()} triangles` }, p.name), sel));
   });
+  box.append(el('label', { class: 'droprow', title: 'On: every object drops onto the plate when you add, move or turn it. ' +
+      'Off: objects keep their height (from the file, or set with Move → Z), for parts printed on top of others.' },
+    el('input', { type: 'checkbox', checked: dropOn(), onchange: (e) => setDrop(e.target.checked) }), el('span', {}, 'Objects sit on the plate')));
   if (S.slots.length > 1) box.append(el('div', { class: 'hint2' }, S.parts.length > 1
     ? 'Click a part (here or on the plate), then press 1–4 to set its filament.'
     : 'One part: colour it by height with ＋ colour on the Preview layer slider.'));
@@ -928,6 +931,7 @@ function showAdded(info, arrange = true) {
   const n0 = tools.length;
   setModel(info);
   S.placement = pl;
+  if (info.plate_shift) { pl.x = num(+pl.x + info.plate_shift[0], 3); pl.y = num(+pl.y + info.plate_shift[1], 3); }
   // copies keep their original's filament; new models get the selected filament
   S.partTools = info.parts.map((_, k) => tools[k] ?? (info.source ? tools[info.source[k - n0]] : undefined) ?? Math.min(S.active, S.slots.length - 1));
   S.toolChanges = changes;
@@ -936,11 +940,12 @@ function showAdded(info, arrange = true) {
   S.dirty = true;
   markStale(); setView('prepare'); reportState();
   if (!arrange) {
-    S.placement.x = (+S.work.printer.bed_x) / 2; S.placement.y = (+S.work.printer.bed_y) / 2;
+    if (!info.plate_shift) { S.placement.x = (+S.work.printer.bed_x) / 2; S.placement.y = (+S.work.printer.bed_y) / 2; }
     syncPlacementInputs(); updateModel(); placePivot();
     return;
   }
-  return arrangeModel();
+  syncPlacementInputs(); updateModel();
+  return arrangeModel(n0);
 }
 // Copy / paste (Ctrl+C, Ctrl+V) and Fill the bed: the selected object, or everything on the plate
 let clip = null;
@@ -2348,25 +2353,61 @@ async function commitObj(A, offset = [0, 0], what = '') {
   try {
     const r = await api('model/transform-part', { part: k, A, offset, placement: placementReq() });
     if (S.model !== model) return;
-    for (const m of modelMesh.children) {
-      const p = r.parts[m.userData.part];
-      m.matrixAutoUpdate = true; m.matrix.identity(); m.position.set(0, 0, 0); m.quaternion.identity(); m.scale.set(1, 1, 1);
-      if (!p) continue;
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.BufferAttribute(b64(p.tris, Float32Array), 3));
-      g.computeVertexNormals();
-      m.geometry.dispose(); m.geometry = g;
-    }
-    model.faces = r.faces; model.size = r.size;
-    S.placement.x = num(+S.placement.x + r.plate_shift[0], 3); S.placement.y = num(+S.placement.y + r.plate_shift[1], 3);
-    if (T.faces) { buildFaces(); drawPaint(); }
-    S.dirty = true;
-    syncPlacementInputs(); updateModel(); placePivot(); markStale(); renderToolPanel(); reportState();
+    applyParts(r);
     if (what) toast(what);
   } catch (e) {
     for (const m of modelMesh.children) { m.matrixAutoUpdate = true; m.matrix.identity(); }
     updateModel(); toast(e.message, true);
   } finally { objBusy = false; }
+}
+// the app changed the objects' shapes / places (k = k: same parts): show them; plate_shift keeps the rest in place
+function applyParts(r) {
+  for (const m of modelMesh.children) {
+    const p = r.parts[m.userData.part];
+    m.matrixAutoUpdate = true; m.matrix.identity(); m.position.set(0, 0, 0); m.quaternion.identity(); m.scale.set(1, 1, 1);
+    if (!p) continue;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(b64(p.tris, Float32Array), 3));
+    g.computeVertexNormals();
+    m.geometry.dispose(); m.geometry = g;
+  }
+  S.model.faces = r.faces; S.model.size = r.size;
+  if (r.plate_shift) { S.placement.x = num(+S.placement.x + r.plate_shift[0], 3); S.placement.y = num(+S.placement.y + r.plate_shift[1], 3); }
+  if (T.faces) { buildFaces(); drawPaint(); }
+  S.dirty = true;
+  syncPlacementInputs(); updateModel(); placePivot(); markStale(); renderToolPanel(); reportState();
+}
+// "Objects sit on the plate" (on by default): off keeps each object's height (from the file, or set in Move)
+const dropOn = () => S.appInfo?.drop_to_plate !== false;
+async function setDrop(on) {
+  try {
+    const r = await api('model/drop', { on, placement: placementReq() });
+    (S.appInfo ||= {}).drop_to_plate = on;
+    if (r.moved) applyParts(r);
+    else if (T.tool) renderToolPanel();
+    toast(on ? (r.moved ? 'Every object is on the plate now' : 'Objects sit on the plate')
+      : 'Objects keep their height now: new models come in at the height they have in the file, and Move has a Z field');
+  } catch (e) { toast(e.message, true); renderObjects(); }
+}
+// Auto orient: the selected object, or every object on the plate (each on its own)
+async function autoOrient() {
+  if (!S.model || S.view !== 'prepare') return toast('Import a model first', true);
+  if (S.calib) return toast('A calibration print is made to print the way it is', true);
+  const one = objMode();
+  toast('Finding the best way up…');
+  try {
+    const r = await api('model/auto-orient', { part: one ? S.selPart : -1, placement: placementReq(), printer: S.sel.printer,
+      filament: S.sel.filament, process: S.sel.process, printer_overrides: S.work.printer, process_overrides: S.work.process });
+    if (!r.changed) return toast(one ? `${objName()} already sits the best way up` : 'It already sits the best way up');
+    if (r.A) {
+      const a = r.A;
+      rotateWorld(new THREE.Matrix4().set(a[0], a[1], a[2], 0, a[3], a[4], a[5], 0, a[6], a[7], a[8], 0, 0, 0, 0, 1));
+      S.dirty = true; changed(); reportState();
+      return toast('Auto oriented: less overhang, more of it on the plate. Rotate → Reset rotation turns it back');
+    }
+    applyParts(r);
+    toast((one ? `Auto oriented ${objName()}` : `Auto oriented ${r.turned} object${r.turned === 1 ? '' : 's'}`) + (r.note || ''));
+  } catch (e) { toast(e.message, true); }
 }
 const m3 = (M4) => { const e = M4.elements; return [e[0], e[4], e[8], e[1], e[5], e[9], e[2], e[6], e[10]]; };   // row-major 3x3
 const objName = () => S.parts[S.selPart]?.name || 'the object';
@@ -2377,7 +2418,8 @@ function modelChanged() {
   S.paint = null;
   buildFaces();
 }
-async function arrangeModel() {
+async function arrangeModel(keep = 0) {
+  if (typeof keep !== 'number') keep = 0;            // (a click event)
   if (!S.model) return toast('Import a model first', true);
   if (S.calib) return toast('A calibration print is one object: nothing to arrange', true);
   if (S.parts.length < 2) return toast('Only one object on the plate: nothing to arrange. Drop more models on the plate (or Import) to add them', true);
@@ -2385,7 +2427,7 @@ async function arrangeModel() {
   let r;
   try {
     r = await api('model/arrange', { printer: S.sel.printer, filament: S.sel.filament, process: S.sel.process,
-      printer_overrides: S.work.printer, process_overrides: S.work.process, placement: placementReq() });
+      printer_overrides: S.work.printer, process_overrides: S.work.process, placement: placementReq(), keep });
   } catch (e) { return toast(e.message, true); }
   if (S.model !== model) return;
   for (const m of modelMesh.children) {
@@ -2397,7 +2439,8 @@ async function arrangeModel() {
     m.geometry.dispose(); m.geometry = g;
   }
   model.faces = r.faces; model.size = r.size;
-  S.placement.x = (+S.work.printer.bed_x) / 2; S.placement.y = (+S.work.printer.bed_y) / 2;
+  if (r.plate_shift) { S.placement.x = num(+S.placement.x + r.plate_shift[0], 3); S.placement.y = num(+S.placement.y + r.plate_shift[1], 3); }
+  else { S.placement.x = (+S.work.printer.bed_x) / 2; S.placement.y = (+S.work.printer.bed_y) / 2; }
   if (T.faces) { buildFaces(); drawPaint(); }
   S.dirty = true;
   syncPlacementInputs(); updateModel(); placePivot(); markStale(); updatePanelValues();
@@ -2621,7 +2664,11 @@ function renderToolPanel() {
       const now = objBox().getCenter(new THREE.Vector3())[a];
       commitObj(ID3, a === 'x' ? [v - now, 0] : [0, v - now]);
     })));
-    P.append(el('div', { class: 'note' }, 'Drag the arrows, or type where its middle goes (mm on the plate).'));
+    if (!dropOn()) P.append(el('div', { class: 'grow two' }, ax('z'), field('z', num(objBox().min.z), 1, (v) => {
+      commitObj(ID3, [0, 0, Math.max(0, v) - objBox().min.z]);
+    })));
+    P.append(el('div', { class: 'note' }, 'Drag the object or the arrows, or type where its middle goes (mm on the plate).' +
+      (dropOn() ? '' : ' Z: how high its bottom is above the plate.')));
     scope();
     return;
   }
@@ -2658,7 +2705,7 @@ function renderToolPanel() {
   if (T.tool === 'move') {
     for (const a of ['x', 'y']) P.append(el('div', { class: 'grow two' }, ax(a), field(a, num(S.placement[a]), 1, (v) => { S.placement[a] = v; changed(); })));
     P.append(el('div', { class: 'gbtns' }, el('button', { class: 'sm', onclick: () => $('#btn-center').click() }, '⌖ Center on plate')));
-    P.append(el('div', { class: 'note' }, 'Drag the red / green arrows on the plate, or type a position (mm, centre of the model).'));
+    P.append(el('div', { class: 'note' }, 'Drag the model or the red / green arrows, or type a position (mm, centre of the model).'));
     scope();
   }
   if (T.tool === 'rotate') {
@@ -2754,10 +2801,61 @@ window.addEventListener('keydown', (e) => {
   const k = e.key.toLowerCase();
   if (map[k]) { setTool(map[k]); e.preventDefault(); }
   if (k === 'a' && S.model) { arrangeModel(); e.preventDefault(); }
+  if (k === 'o' && S.model) { autoOrient(); e.preventDefault(); }
   if (e.key === 'Delete' && S.model && !S.calib) { removeSelected(); e.preventDefault(); }
   if (e.key === 'Escape' && T.tool) setTool(null);
 });
 $$('#gizmo-bar button').forEach((b) => { b.onclick = () => setTool(b.dataset.tool); });
+$('#btn-orient').onclick = autoOrient;
+
+// drag an object on the plate to move it, no tool needed: one of several moves on its own, a single model moves
+// the plate. A click without moving still selects; dragging beside the model still turns the view.
+const DR = { on: false };
+function planeHit(e, plane) {
+  const r = renderer.domElement.getBoundingClientRect();
+  const ray = new THREE.Raycaster();
+  ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
+  return ray.ray.intersectPlane(plane, new THREE.Vector3());
+}
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || S.view !== 'prepare' || !modelMesh || objBusy
+      || T.tool === 'paint' || T.tool === 'layflat' || tc.dragging || tc.axis) return;
+  const hit = hitModel(e);
+  if (!hit) return;
+  const k = hit.object.userData.part;
+  if (S.parts.length > 1 && !S.calib && k !== S.selPart) selectPart(k);
+  Object.assign(DR, { on: true, moved: false, d: null, id: e.pointerId, x0: e.clientX, y0: e.clientY, obj: objMode(),
+    plane: new THREE.Plane(new THREE.Vector3(0, 0, 1), -hit.point.z), p0: hit.point.clone(), pl0: [+S.placement.x, +S.placement.y] });
+  controls.enabled = false;                  // (this runs before the view's own handler)
+}, true);
+renderer.domElement.addEventListener('pointermove', (e) => {
+  if (!DR.on || e.pointerId !== DR.id) return;
+  if (!DR.moved) {
+    if (Math.hypot(e.clientX - DR.x0, e.clientY - DR.y0) < 5) return;
+    DR.moved = true;
+    renderer.domElement.setPointerCapture(e.pointerId);
+    renderer.domElement.style.cursor = 'grabbing';
+  }
+  const p = planeHit(e, DR.plane);
+  if (!p) return;
+  DR.d = [p.x - DR.p0.x, p.y - DR.p0.y];
+  if (DR.obj) previewObj(new THREE.Matrix4().makeTranslation(DR.d[0], DR.d[1], 0));
+  else {
+    S.placement.x = num(DR.pl0[0] + DR.d[0]); S.placement.y = num(DR.pl0[1] + DR.d[1]);
+    syncPlacementInputs(); updateModel(); placePivot(); if (T.tool) updatePanelValues();
+  }
+});
+function endDrag() {
+  if (!DR.on) return;
+  DR.on = false;
+  controls.enabled = true;
+  renderer.domElement.style.cursor = '';
+  if (!DR.moved || !DR.d) return;
+  if (DR.obj) commitObj(ID3, DR.d);
+  else { S.dirty = true; markStale(); reportState(); }
+}
+renderer.domElement.addEventListener('pointerup', endDrag);
+renderer.domElement.addEventListener('pointercancel', endDrag);
 
 // ------------------------------------------------------------------ wiring
 function wire() {
@@ -3456,6 +3554,7 @@ const HELP_ACTIONS = {
   tower: () => openSetting('process', 'prime_tower'),
   sequence: () => openSetting('process', 'print_sequence'),
   arrange: () => { setView('prepare'); arrangeModel(); },
+  autoorient: () => { setView('prepare'); autoOrient(); },
   report: () => openReport(),
   clearance: () => { openEditor('printer'); modal.tab = 'Toolhead clearance'; renderModal(); },
   connection: () => { openEditor('printer'); modal.tab = 'Connection'; renderModal(); },

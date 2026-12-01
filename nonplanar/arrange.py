@@ -63,8 +63,10 @@ def _raster(poly, x0, y0, w, h):
     return shapely.contains_xy(poly, gx, gy).astype(np.float32)
 
 
-def pack(outlines, bed_x, bed_y, gap):
-    """outlines: shapely polygons (any position). Returns the (dx, dy) to move each one, or None if they don't fit."""
+def pack(outlines, bed_x, bed_y, gap, fixed=None):
+    """outlines: shapely polygons (any position). Returns the (dx, dy) to move each one, or None if they don't fit.
+    fixed: outlines already on the plate (plate coordinates) that stay where they are: the others go into the
+    free space around them (nearest first), and nothing is re-centred."""
     from scipy.signal import fftconvolve          # (slow to load, so only when it is needed)
     half = RES * 0.75                      # a cell's half diagonal: keeps the real gap at least `gap`
     W, H = int(np.floor((bed_x - 2 * EDGE) / RES)), int(np.floor((bed_y - 2 * EDGE) / RES))
@@ -75,6 +77,11 @@ def pack(outlines, bed_x, bed_y, gap):
     moves = [None] * len(outlines)
     used = None                             # bounding box of everything placed so far (grid cells)
     cx, cy = W / 2, H / 2
+    if fixed:
+        for f in fixed:
+            occ = np.maximum(occ, _raster(f.buffer(gap + half), EDGE, EDGE, W, H))
+        fx0, fy0, fx1, fy1 = unary_union(fixed).bounds
+        used = ((fx0 - EDGE) / RES, (fy0 - EDGE) / RES, (fx1 - EDGE) / RES, (fy1 - EDGE) / RES)
     for k in order:
         p = outlines[k].buffer(half)
         bx0, by0, bx1, by1 = p.bounds
@@ -105,6 +112,8 @@ def pack(outlines, bed_x, bed_y, gap):
         moves[k] = (ox - bx0, oy - by0)
         placed = shapely.affinity.translate(outlines[k], moves[k][0], moves[k][1]).buffer(gap + half)
         occ = np.maximum(occ, _raster(placed, EDGE, EDGE, W, H))
+    if fixed:
+        return moves
     # centre the whole arrangement on the plate
     allp = unary_union([shapely.affinity.translate(o, *m) for o, m in zip(outlines, moves)])
     x0, y0, x1, y1 = allp.bounds
@@ -112,10 +121,10 @@ def pack(outlines, bed_x, bed_y, gap):
     return [(dx + sx, dy + sy) for dx, dy in moves]
 
 
-def arrange(parts, L, bed_x, bed_y, gap, min_gap=None):
+def arrange(parts, L, bed_x, bed_y, gap, min_gap=None, drop=True):
     """parts: meshes in model coordinates; L: 3x3 orientation/scale of the model on the plate.
     Returns {"moves": [3-vector per part, in model coordinates], "gap", "groups"} or raises ValueError.
-    Each group also drops onto the plate (its lowest point at the bed)."""
+    Each group also drops onto the plate (its lowest point at the bed), unless drop is False."""
     grp, pts = groups(parts, L)
     outlines = [unary_union([MultiPoint(pts[k][:, :2]).convex_hull for k in g]).convex_hull for g in grp]
     outlines = [o if isinstance(o, Polygon) else o.buffer(0.5) for o in outlines]
@@ -135,7 +144,7 @@ def arrange(parts, L, bed_x, bed_y, gap, min_gap=None):
     moves = [None] * len(parts)
     for g, (dx, dy) in zip(grp, res):
         gz = min(pts[k][:, 2].min() for k in g)
-        d = Linv @ np.array([dx, dy, zmin - gz])
+        d = Linv @ np.array([dx, dy, zmin - gz if drop else 0.0])
         for k in g:
             moves[k] = d
     return {"moves": moves, "gap": used, "groups": grp}

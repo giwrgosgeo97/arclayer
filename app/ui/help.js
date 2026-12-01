@@ -130,13 +130,26 @@ export const HELP = [
     go: [['Arrange now', 'arrange'], ['Print sequence setting', 'sequence']] },
   { id: 'several', t: 'Several models on one plate, copy / paste, fill the plate',
     q: 'several multiple many models stl add second another drag drop copy paste duplicate clone fill plate bed delete remove one object rotate scale each object single own size turn',
-    a: `Drop more models on the plate (or <b>Import</b>): with a model already there, the new one is <b>added</b> next to it
-      and the plate is arranged. Select an object (click it, or in the Objects list) and press <b>Ctrl+C</b> then
+    a: `Drop more models on the plate (or <b>Import</b>): with a model already there, the new one is <b>added</b> in a
+      free spot and the objects already there stay where you put them (⊞ Arrange spreads out everything). <b>Drag an
+      object</b> to move it, no tool needed (dragging beside it turns the view). Select an object (click it, or in the Objects list) and press <b>Ctrl+C</b> then
       <b>Ctrl+V</b> (or ⧉ Copy) for a copy. <b>▦ Fill plate</b> adds as many copies of the selected object as fit (nothing
       selected: of everything on the plate). <b>Delete</b> (or ✕) removes the selected object only.<br>
       <b>Move, Rotate, Scale and Lay on face work on the selected object only</b> (its name shows in the tool's title);
       click an empty spot on the plate to change the whole plate again.`,
-    go: [['Arrange now', 'arrange']] },
+    go: [['Arrange now', 'arrange'], ['Auto orient now', 'autoorient']] },
+  { id: 'dropplate', t: 'Objects sit on the plate (or keep their height)',
+    q: 'floating air in the air float above plate bed touch drop down on plate height z raise lift sit',
+    a: `<b>Objects sit on the plate</b> (in the Objects list, on by default): every object drops onto the plate when it is
+      added, moved, turned or arranged, so nothing hangs in the air. Untick it to keep each object's height: a new model
+      comes in at the height it has in its file, and Move (with an object selected) gets a <b>Z</b> field for the height
+      of its bottom above the plate. Ticking it again drops everything onto the plate.` },
+  { id: 'autoorient', t: 'Auto orient: turn a model the best way up',
+    q: 'auto orient orientation automatic best way up rotate flat lay down overhang less support stable',
+    a: `<b>Auto orient</b> (in the tool bar left of the plate, or the O key) turns the selected object, or every object on
+      the plate when none is selected, the way up that needs the least support (faces overhanging more than 45°), puts the
+      most of it on the plate and keeps it low. If an object already sits that way it isn't moved. An object that would
+      touch another after turning goes to a free spot.` },
   { id: 'queue', t: 'Print several plates one after another (plate queue)',
     q: 'plates several plate queue second plate next plate batch print in a row merge plates pause remove print continue',
     a: `Slice a plate and press <b>＋ Queue</b> (next to Export): it is kept. Load the next plate, slice it, and

@@ -158,6 +158,8 @@ def load_model(name, data=None, path=None, as_project=True):
                              "Open the original model or project instead.") from e
         raise
     shown = (meta or {}).get("model_name") or name
+    if not meta and _drop_on():
+        _drop_groups(parts, np.eye(3))                 # separate bodies in one file: each one on the plate
     out = _use_parts(parts, shown, path)
     S.calib = None
     cal = (meta or {}).get("calibration")
@@ -210,42 +212,185 @@ def _plate_shift(c0, L):
     return (c1 - c0 - (L @ S.last_shift)[:2]).round(4).tolist()
 
 
+def _drop_on():
+    """Objects sit on the plate (on by default): each object drops down when it is added, moved or turned."""
+    return _app_settings().get("drop_to_plate", True) is not False
+
+
+def _drop_groups(parts, L, only=None):
+    """Each object (parts that touch) down onto the plate: its lowest point at the plate's lowest point.
+    only: part indices whose objects drop (default: every object). Returns True if something moved."""
+    if len(parts) < 2:
+        return False
+    grp, pts = arrange_mod.groups(parts, L)
+    z0 = min(p[:, 2].min() for p in pts)
+    Li = np.linalg.inv(L)
+    moved = False
+    for g in grp:
+        if only is not None and not set(g) & set(only):
+            continue
+        dz = z0 - min(pts[k][:, 2].min() for k in g)
+        if dz < -1e-4:
+            d = Li @ np.array([0.0, 0.0, dz])
+            for k in g:
+                parts[k].apply_translation(d)
+            moved = True
+    return moved
+
+
+def _transform_group(members, A, off, L):
+    """Turn / scale the object made of these parts by A (3x3, plate directions) about its middle at its lowest
+    point, and move it by off (x, y, z mm on the plate). It keeps its height unless off has a z."""
+    Li = np.linalg.inv(L)
+    q = np.vstack([np.asarray(S.parts[i].vertices) for i in members]) @ L.T
+    piv = np.array([(q[:, 0].min() + q[:, 0].max()) / 2, (q[:, 1].min() + q[:, 1].max()) / 2, q[:, 2].min()])
+    new = [(np.asarray(S.parts[i].vertices) @ L.T - piv) @ A.T + piv for i in members]
+    allv = np.vstack(new)
+    lo, hi = allv.min(0), allv.max(0)
+    fix = np.array([piv[0] + off[0] - (lo[0] + hi[0]) / 2, piv[1] + off[1] - (lo[1] + hi[1]) / 2, piv[2] + off[2] - lo[2]])
+    for i, v in zip(members, new):
+        v += fix                                       # same middle (plus the move) and height as before
+        m = S.parts[i].copy()
+        m.vertices = v @ Li.T
+        if np.linalg.det(A) < 0:                       # a mirror turns the faces inside out: turn them back
+            m.invert()
+        S.parts[i] = m
+
+
 def transform_part(req):
     """Move, turn or scale one object (the part and the parts touching it) without changing the others.
     A: 3x3 (row-major) in plate directions, about the object's middle at its lowest point; offset: mm on the
-    plate. The change goes into the object's own mesh; the object stays at the same height (on the plate)."""
+    plate (x, y and, with "objects sit on the plate" off, z). The change goes into the object's own mesh."""
     if S.mesh is None or S.calib is not None:
         raise ValueError("Nothing to change")
     k = int(req["part"])
     if not 0 <= k < len(S.parts):
         raise ValueError("No such object")
     L = _linear(req.get("placement"))
-    Li = np.linalg.inv(L)
     grp, _ = arrange_mod.groups(S.parts, L)
     members = next(g for g in grp if k in g)
     A = np.asarray(req.get("A") or np.eye(3).ravel(), float).reshape(3, 3)
     if not np.all(np.isfinite(A)) or abs(np.linalg.det(A)) < 1e-6:
         raise ValueError("That would make the object flat")
-    off = np.array([*(float(x) for x in (req.get("offset") or [0, 0])[:2]), 0.0])
+    o = [float(x) for x in (req.get("offset") or [0, 0])][:3]
+    off = np.array(o + [0.0] * (3 - len(o)))
+    if _drop_on():
+        off[2] = 0.0
     c0 = _plate_centre(S.parts, L)
-    q = np.vstack([np.asarray(S.parts[i].vertices) for i in members]) @ L.T
-    piv = np.array([(q[:, 0].min() + q[:, 0].max()) / 2, (q[:, 1].min() + q[:, 1].max()) / 2, q[:, 2].min()])
-    new = []
-    for i in members:
-        v = (np.asarray(S.parts[i].vertices) @ L.T - piv) @ A.T + piv + off
-        new.append(v)
-    allv = np.vstack(new)
-    lo, hi = allv.min(0), allv.max(0)
-    fix = np.array([piv[0] + off[0] - (lo[0] + hi[0]) / 2, piv[1] + off[1] - (lo[1] + hi[1]) / 2, piv[2] - lo[2]])
-    for i, v in zip(members, new):
-        v += fix                                       # same middle and height as before: it stays on the plate
-        m = S.parts[i].copy()
-        m.vertices = v @ Li.T
-        if np.linalg.det(A) < 0:                       # a mirror turns the faces inside out: turn them back
-            m.invert()
-        S.parts[i] = m
+    _transform_group(members, A, off, L)
+    if _drop_on():
+        _drop_groups(S.parts, L, only=members)
     info = _use_parts(S.parts, S.model_name, S.model_path)
     info.update(plate_shift=_plate_shift(c0, L), members=members)
+    return info
+
+
+def _rot_to(a, b):
+    """Rotation (3x3) that turns unit vector a onto unit vector b."""
+    v, c = np.cross(a, b), float(a @ b)
+    if c < -0.999999:                                  # opposite: half a turn about any axis square to a
+        p = np.array([1.0, 0, 0]) if abs(a[0]) < 0.9 else np.array([0, 1.0, 0])
+        p -= a * (a @ p)
+        p /= np.linalg.norm(p)
+        return 2 * np.outer(p, p) - np.eye(3)
+    K = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    return np.eye(3) + K + K @ K / (1 + c)
+
+
+def best_orientation(V, F, overhang_deg=45.0):
+    """V, F: the object in plate coordinates. Tries putting each big flat side of its outline (convex hull) and
+    each axis down; scores the area that would need support (faces steeper than overhang_deg, not on the plate),
+    the area on the plate (more holds better) and the height. Returns (3x3 rotation, score now, best score)."""
+    V = np.asarray(V, float)
+    F = np.asarray(F)
+    if len(F) > 300_000:                               # plenty for scoring
+        F = F[np.random.default_rng(0).choice(len(F), 300_000, replace=False)]
+    tri = V[F]
+    cr = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    ar = np.linalg.norm(cr, axis=1) / 2
+    ok = ar > 1e-12
+    tri, cr, ar = tri[ok], cr[ok], ar[ok]
+    n = cr / (2 * ar[:, None])
+    cen = tri.mean(1)
+    total = float(ar.sum()) or 1.0
+    diag = float(np.linalg.norm(V.max(0) - V.min(0))) or 1.0
+    cands = [np.array([0, 0, -1.0])]                   # now (the first one)
+    cands += [np.array(d, float) for d in ((0, 0, 1), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0))]
+    try:
+        h = trimesh.convex.convex_hull(V)
+        key = {}
+        for nn, a in zip(np.round(h.face_normals, 2), h.area_faces):
+            key[tuple(nn)] = key.get(tuple(nn), 0.0) + float(a)
+        for nn, _ in sorted(key.items(), key=lambda kv: -kv[1])[:30]:
+            d = np.array(nn, float)
+            if np.linalg.norm(d) > 0.5:
+                cands.append(d / np.linalg.norm(d))
+    except Exception as e:
+        print("auto orient hull:", e)
+    cos_o = np.cos(np.radians(90 - overhang_deg))     # a face pointing down more than this needs support
+    best, now = None, None
+    for d in cands:
+        nz = -(n @ d)                                  # the face's z direction once d points down
+        u = -(cen @ d)
+        u0 = float((-(V @ d)).min())
+        h = float((-(V @ d)).max()) - u0
+        up = u - u0
+        over = float(ar[(nz < -cos_o) & (up > 0.3)].sum())
+        contact = float(ar[(nz < -0.995) & (up < 0.15)].sum())
+        score = over - 0.5 * contact + 0.02 * total * h / diag
+        if now is None:
+            now = score
+        if best is None or score < best[0] - 1e-9:
+            best = (score, d)
+    if best[0] > now - 0.01 * total:                   # not clearly better: leave it as it is
+        return np.eye(3), now, now
+    return _rot_to(best[1], np.array([0, 0, -1.0])), now, best[0]
+
+
+def auto_orient(req):
+    """Auto orient: the selected object, or every object on the plate (each on its own). With one object on the
+    plate the page turns the plate (returns A); otherwise the change goes into the objects' meshes."""
+    if S.mesh is None:
+        raise ValueError("Import a model first")
+    if S.calib is not None:
+        raise ValueError("A calibration print is made to print as it is")
+    L = _linear(req.get("placement"))
+    grp, pts = arrange_mod.groups(S.parts, L)
+    k = int(req.get("part", -1))
+    todo = [g for g in grp if k in g] if 0 <= k < len(S.parts) else grp
+    def rot(g):
+        V, F, base = [], [], 0
+        for i in g:
+            V.append(pts[i])
+            F.append(np.asarray(S.parts[i].faces) + base)
+            base += len(pts[i])
+        return best_orientation(np.vstack(V), np.vstack(F))
+    if len(grp) == 1:
+        R, a, b = rot(grp[0])
+        return {"A": R.ravel().round(9).tolist(), "changed": not np.allclose(R, np.eye(3))}
+    c0 = _plate_centre(S.parts, L)
+    moved = []
+    for g in todo:
+        R, a, b = rot(g)
+        if not np.allclose(R, np.eye(3)):
+            _transform_group(g, R, np.zeros(3), L)
+            moved.append(g)
+    if not moved:
+        return {"changed": False}
+    if _drop_on():
+        _drop_groups(S.parts, L)
+    note = ""
+    # a turned object that now touches another would be glued to it (parts that touch are one object): move it
+    hs = _hulls(grp, L, np.zeros(2))
+    s, _, gap, _ = _plate_ctx(req) if req.get("printer") else (None, None, 6.0, "")
+    crowd = [g for i, g in enumerate(grp) if g in moved and any(hs[i].distance(hs[j]) < 1.0 for j in range(len(grp)) if j != i)]
+    if crowd and s is not None:
+        if _free_spots(s, L, req.get("placement"), [g for g in grp if g not in crowd], crowd, gap, c0) is None:
+            note = ". Some objects now touch: press Arrange (A) or move them apart"
+    elif crowd:
+        note = ". Some objects now touch: press Arrange (A) or move them apart"
+    info = _use_parts(S.parts, S.model_name, S.model_path)
+    info.update(plate_shift=_plate_shift(c0, L), changed=True, turned=len(moved), note=note)
     return info
 
 
@@ -280,20 +425,27 @@ def add_model(name, data=None, path=None, placement=None):
     for k, m in enumerate(S.parts):
         if not m.metadata.get("name"):
             m.metadata["name"] = old_base if len(S.parts) == 1 else f"{old_base} {k + 1}"
+    L = _linear(placement)
+    Li = np.linalg.inv(L)
     inv = np.eye(4)
-    inv[:3, :3] = np.linalg.inv(_linear(placement))
-    group = trimesh.util.concatenate(new) if len(new) > 1 else new[0].copy()
-    group.apply_transform(inv)
+    inv[:3, :3] = Li
     for m in new:
         m.apply_transform(inv)
-    lo, hi = group.bounds
-    olo, ohi = S.mesh.bounds
-    # beside the plate's parts (in the plate's own coordinates; the arrange step tidies it up)
-    d = [ohi[0] + 10 - lo[0], (olo[1] + ohi[1]) / 2 - (lo[1] + hi[1]) / 2, olo[2] - lo[2]]
+    # beside the plate's objects, on the plate (worked out on the plate; the page then finds it a free spot)
+    o = np.vstack([np.asarray(m.vertices) for m in S.parts]) @ L.T
+    q = np.vstack([np.asarray(m.vertices) for m in new]) @ L.T      # = the file's own coordinates
+    olo, ohi, lo, hi = o.min(0), o.max(0), q.min(0), q.max(0)
+    z = olo[2] if _drop_on() else olo[2] + max(0.0, lo[2])            # off: the height it has in the file
+    d = Li @ np.array([ohi[0] + 10 - lo[0], (olo[1] + ohi[1]) / 2 - (lo[1] + hi[1]) / 2, z - lo[2]])
     for m in new:
         m.apply_translation(d)
-    out = _use_parts(S.parts + new, S.model_name or name, S.model_path)
+    c0 = _plate_centre(S.parts, L)
+    parts = S.parts + new
+    if _drop_on():
+        _drop_groups(parts, L, only=range(len(S.parts), len(parts)))
+    out = _use_parts(parts, S.model_name or name, S.model_path)
     out["added"] = len(new)
+    out["plate_shift"] = _plate_shift(c0, L)
     return out
 
 
@@ -368,6 +520,7 @@ def duplicate_model(req):
     if len(S.parts) + count * len(src) > 256:
         raise ValueError("That's too many parts on one plate (256 at most)")
     olo, ohi = S.mesh.bounds
+    n0, c_ref = len(S.parts), _plate_centre(S.parts, _linear(req.get("placement")))
     new, source = [], []
     for c in range(count):
         for k in src:
@@ -381,15 +534,71 @@ def duplicate_model(req):
             m.metadata["name"] = os.path.splitext(S.model_name or "model")[0] + ("" if len(S.parts) == 1 else f" {k + 1}")
     S.parts = S.parts + new
     S.mesh = trimesh.util.concatenate(S.parts)
-    r = arrange_model(req)
+    r = arrange_model({**req, "keep": 0 if req.get("fill") else n0}, c_ref=c_ref)
     info = _use_parts(S.parts, S.model_name, S.model_path)
     info.update(text=(f"Filled the plate: {count} more" if req.get("fill") else f"Pasted {count}") +
                 f" ({'copy' if count == 1 else 'copies'}). " + r["text"], source=source, added=len(new))
+    if r.get("plate_shift") is not None:
+        info["plate_shift"] = r["plate_shift"]
     return info
 
 
-def arrange_model(req):
-    """Auto arrange: spread the parts over the plate (gap from the print sequence / toolhead clearance)."""
+def _hulls(groups, L, off):
+    from shapely.geometry import MultiPoint
+    from shapely.ops import unary_union
+    return [unary_union([MultiPoint((np.asarray(S.parts[k].vertices) @ L.T)[:, :2] + off).convex_hull for k in g]).convex_hull
+            for g in groups]
+
+
+def _free_spots(s, L, placement, fixed, new, gap, c):
+    """Move the objects in new (lists of part indices) to free spots on the plate around the ones in fixed, which
+    stay where they are (c: the middle that placement x/y refers to). Returns the gap used, or None if no room."""
+    bx, by = float(s.bed_x), float(s.bed_y)
+    pl = placement or {}
+    off = np.array([float(pl.get("x", bx / 2)), float(pl.get("y", by / 2))]) - np.asarray(c, float)[:2]
+    fo, no = _hulls(fixed, L, off), _hulls(new, L, off)
+    moves = None
+    for g in ([gap] if s.print_sequence == "by_object" else [gap, max(2.0, gap / 2)]):
+        moves = arrange_mod.pack(no, bx, by, g, fixed=fo)
+        if moves is not None:
+            used = g
+            break
+    if moves is None:
+        return None
+    Li = np.linalg.inv(L)
+    for g, (dx, dy) in zip(new, moves):
+        d = Li @ np.array([dx, dy, 0.0])
+        for k in g:
+            S.parts[k].apply_translation(d)
+    if _drop_on():
+        _drop_groups(S.parts, L, only=[k for g in new for k in g])
+    return used
+
+
+def _place_new(s, L, placement, keep, gap, why, c_ref=None):
+    """Objects added to the plate (parts keep..) go to free spots; the objects already there (parts < keep) stay
+    where they are. Returns the page's model info with plate_shift, or None if they don't fit."""
+    grp, _ = arrange_mod.groups(S.parts, L)
+    fixed = [g for g in grp if max(g) < keep]
+    new = [g for g in grp if max(g) >= keep]
+    if not fixed or not new:
+        return None
+    c = _plate_centre(S.parts, L) if c_ref is None else np.asarray(c_ref, float)
+    used = _free_spots(s, L, placement, fixed, new, gap, c)
+    if used is None:
+        return None
+    info = _use_parts(S.parts, S.model_name, S.model_path)
+    info["plate_shift"] = _plate_shift(c, L)
+    n = len(new)
+    info["text"] = (f"Placed the new {'object' if n == 1 else f'{n} objects'} in free space, {used:.0f} mm from the "
+                    f"others ({why if used == gap else 'closer than ' + f'{gap:.0f} mm'}). "
+                    "Arrange (A) spreads out everything")
+    return info
+
+
+def arrange_model(req, c_ref=None):
+    """Auto arrange: spread the parts over the plate (gap from the print sequence / toolhead clearance).
+    keep=n: the first n parts stay where they are and only the others are placed (a model added to the plate)."""
     if S.mesh is None:
         raise ValueError("No model loaded")
     if len(S.parts) < 2:
@@ -406,9 +615,14 @@ def arrange_model(req):
     gap, why = arrange_mod.gap_for(s)
     if req.get("gap") is not None:
         gap, why = float(req["gap"]), "your setting"
+    keep = int(req.get("keep") or 0)
+    if 0 < keep < len(S.parts):
+        r = _place_new(s, _linear(req.get("placement")), req.get("placement"), keep, gap, why, c_ref)
+        if r is not None:
+            return r
     by_object = s.print_sequence == "by_object"
     r = arrange_mod.arrange(S.parts, M[:3, :3], float(s.bed_x), float(s.bed_y), gap,
-                            min_gap=None if by_object else 2.0)
+                            min_gap=None if by_object else 2.0, drop=_drop_on())
     for m, d in zip(S.parts, r["moves"]):
         m.apply_translation(d)
     mesh = trimesh.util.concatenate(S.parts)
@@ -1401,7 +1615,8 @@ class Handler(BaseHTTPRequestHandler):
                     "printer_images_dir": PRINTER_IMAGES, "send_options": st.get("send_options") or {},
                     "plate": st.get("plate") or "Textured PEI Plate", "plates": list(PLATES),
                     "camera_url": st.get("camera_url") or "", "autoconnect": st.get("autoconnect"),
-                    "intro_seen": bool(st.get("intro_seen"))}
+                    "intro_seen": bool(st.get("intro_seen")),
+                    "drop_to_plate": st.get("drop_to_plate", True) is not False}
         if ep == "recent":
             return {"items": _recent()}
         if ep == "calibration/tests":
@@ -1531,6 +1746,20 @@ class Handler(BaseHTTPRequestHandler):
             return info
         if ep == "model/transform-part":
             return transform_part(req)
+        if ep == "model/auto-orient":
+            return auto_orient(req)
+        if ep == "model/drop":                  # "Objects sit on the plate": on / off (on drops them all now)
+            on = bool(req.get("on"))
+            _set_app_settings(drop_to_plate=on)
+            if not on or S.mesh is None or S.calib is not None or len(S.parts) < 2:
+                return {"on": on, "moved": False}
+            L = _linear(req.get("placement"))
+            c0 = _plate_centre(S.parts, L)
+            if not _drop_groups(S.parts, L):
+                return {"on": on, "moved": False}
+            info = _use_parts(S.parts, S.model_name, S.model_path)
+            info.update(on=on, moved=True, plate_shift=_plate_shift(c0, L))
+            return info
         if ep == "model/arrange":
             return arrange_model(req)
         if ep == "calibration/create":

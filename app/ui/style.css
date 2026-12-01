@@ -193,6 +193,8 @@ body.view-device #canvas-wrap { display: none; }
 .objects .part span.n { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .objects .part select { width: 104px; padding: 2px 4px; }
 .objects .hint2 { font-size: 11px; color: var(--muted); }
+.objects .droprow { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); margin: 6px 0 2px; cursor: pointer; }
+.objects .droprow input { margin: 0; }
 .objects .chg { display: flex; align-items: center; gap: 8px; font-size: 12px; }
 .objects .chg span.n { flex: 1; }
 .objects .chg button { padding: 0 6px; background: none; border: none; color: var(--muted); }
