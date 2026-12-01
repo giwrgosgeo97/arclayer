@@ -24,6 +24,7 @@ from nonplanar.slicer import load_parts, slice_model, placement_matrix
 from nonplanar.gcode import write_gcode, bend_layers
 from nonplanar.collision import check, safe_angle
 from nonplanar.config import Settings
+from nonplanar import support as support_mod
 from nonplanar.threemf import load_3mf_parts
 from nonplanar import bambu, project, calibration, machine
 from nonplanar.transforms import ConicalTransform
@@ -1029,6 +1030,7 @@ def run_slice(req):
         s = tool_settings[0]
         filaments = [{"type": d.get("type", "PLA"), "color": d.get("color", "#808080")} for d in fil_presets]
         plate = req.get("plate") if req.get("plate") in PLATES else "Textured PEI Plate"
+        support_mod.NOTES.clear()
         for note in _plate_temps(tool_settings, filaments, plate):
             _job_log("Note: " + note)
         _job_log(f"Plate: {plate}, bed {s.bed_temp_first:g} °C")
@@ -1211,6 +1213,9 @@ def run_slice(req):
                     _job_log("WARNING: " + seq_warn[-1]["text"])
             except Exception as e:
                 print("flat top check:", e)
+        for note in dict.fromkeys(support_mod.NOTES):     # e.g. build-plate-only support that can't reach
+            seq_warn.append({"kind": "support", "text": note})
+            _job_log("Note: " + note)
         coll["sequence"] = seq_warn                      # print by object: objects too close / too tall
         coll["order"] = order
         coll["angle_requested"] = requested

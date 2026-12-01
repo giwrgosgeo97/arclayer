@@ -102,6 +102,7 @@ def _painted(regions, over, enforce, block):
 
 
 TREE_STYLES = ("tree_slim", "tree_strong", "tree_hybrid", "organic")
+NOTES = []        # things to tell the person after slicing (the app empties it before each slice)
 
 
 def _generate(regions, thick, s, log, enforce=None, block=None):
@@ -123,6 +124,21 @@ def _generate(regions, thick, s, log, enforce=None, block=None):
         support = _columns(regions, over, s, gap, shadow, grid=s.support_style == "grid")
         contact, info = over, ""
     result = _finish(regions, support, contact, s, gap)
+    if shadow is not None:
+        # build plate only: overhangs above the part itself can't get a support that stands on the plate
+        need = held = 0.0
+        for j in range(n):
+            if over[j].is_empty:
+                continue
+            need += over[j].area
+            i = j - 1 - gap
+            if 0 <= i < n and not support[i].is_empty:
+                held += _inter(over[j], support[i].buffer(s.support_xy_distance + 0.5)).area
+        if need > 0 and held < 0.8 * need:
+            share = 1 - held / need
+            NOTES.append(("All" if held < 0.02 * need else f"{share:.0%} of the") + " overhang area is above the part itself, "
+                         "so a support standing on the plate can't reach it, and \"On build plate only\" leaves it without "
+                         "support. Untick it to let supports stand on the part, or lay the part another way (Auto orient).")
 
     vol = sum(b.area + f.area for b, f in result)
     used = sum(1 for b, f in result if not (b.is_empty and f.is_empty))
@@ -277,6 +293,15 @@ def _tree(regions, over, s, gap, shadow):
         o = over[j]
         if o.is_empty:
             continue
+        if s.support_remove_small_overhang:
+            # thin strips (a sloped bottom edge seen by curved layers) and specks: a branch there is just a dot
+            # on the bed (normal support drops these too)
+            o = _clean(o, 0.5 * s.support_line_width)
+            keep = [p for p in getattr(o, "geoms", [o]) if not p.is_empty and p.area >= 4 * s.support_line_width ** 2]
+            o = _union(keep) if keep else EMPTY
+            over[j] = o
+            if o.is_empty:
+                continue
         if style == "tree_hybrid":
             large = [p for p in getattr(o, "geoms", [o]) if p.area > max(4 * dist * dist, 25.0)
                      and not p.buffer(-dist / 2).is_empty]

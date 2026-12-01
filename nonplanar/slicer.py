@@ -289,9 +289,11 @@ def plane_sections(mesh, heights):
     F = np.asarray(mesh.faces)
     tri_z = V[F, 2]
     zlo, zhi = tri_z.min(1), tri_z.max(1)
-    # planes k with zlo <= h_k < zhi (a vertex exactly on a plane counts as above it)
+    # planes k with zlo <= h_k <= zhi. A vertex exactly on a plane counts as above it, so a triangle whose
+    # top corner is on the plane crosses it too (leaving those out lost whole layers: every side face of a
+    # model with corners at exactly that height, e.g. a 1 mm chamfer cut into halves at 0.5 mm)
     k0 = np.searchsorted(heights, zlo, side="left")
-    k1 = np.searchsorted(heights, zhi, side="left")
+    k1 = np.searchsorted(heights, zhi, side="right")
     cnt = k1 - k0
     face = np.repeat(np.arange(len(F)), cnt)
     plane = np.repeat(k0, cnt) + (np.arange(cnt.sum()) - np.repeat(np.cumsum(cnt) - cnt, cnt))
