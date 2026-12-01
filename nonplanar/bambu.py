@@ -236,8 +236,7 @@ def thumbnail(preview, preview_tools, colors, size=256):
     used = np.bincount(np.asarray(cols, int), weights=[len(s) for s in segs], minlength=len(rgb) or 1)
     luma = [0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] for c in rgb] or [128.0]
     avg = float(np.dot(used[:len(luma)], luma) / max(used[:len(luma)].sum(), 1e-9))
-    img[:, :, :3] = 235 if avg < 110 else 38
-    img[:, :, 3] = 255
+    bg = 235 if avg < 110 else 38
     order = np.argsort([s[:, 2].mean() + s[:, 1].mean() * -0.01 for s in segs])   # back and low first
     for i in order:
         p, t = segs[i], cols[i]
@@ -250,6 +249,17 @@ def thumbnail(preview, preview_tools, colors, size=256):
         shade = 0.6 + 0.4 * (q[:, 2] - zmin) / (zmax - zmin)
         img[y, x, :3] = (base[None, :] * shade[:, None]).clip(0, 255).astype(np.uint8)
         img[y, x, 3] = 255
+    # only a thin outline around the model, the rest stays clear: the printer writes the time and % over the picture
+    m = img[:, :, 3] > 0
+    r = max(2, size // 64)
+    halo = m.copy()
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            if dx * dx + dy * dy <= r * r:
+                halo[max(dy, 0):size + min(dy, 0), max(dx, 0):size + min(dx, 0)] |=                     m[max(-dy, 0):size + min(-dy, 0), max(-dx, 0):size + min(-dx, 0)]
+    halo &= ~m
+    img[halo, :3] = bg
+    img[halo, 3] = 255
     return _png(img)
 
 
