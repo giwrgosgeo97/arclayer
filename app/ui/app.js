@@ -39,28 +39,45 @@ const store = {
   },
 };
 window.addEventListener('pagehide', () => store.flush());
+const UNDO = { stack: [], cur: null, busy: false, inflight: 0, timer: 0 };   // Ctrl+Z (see undo())
+const DR = { on: false };              // the object being dragged on the plate (see the drag code)
 async function api(path, body) {
   const opt = body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
-  const r = await fetch('/api/' + path, opt);
-  const j = await answer(r);
-  if (!r.ok || j.error) throw new Error(j.error || r.statusText);
-  if (!QUIET.has(path)) wake();
-  return j;
+  const quiet = QUIET.has(path);
+  if (!quiet) UNDO.inflight++;
+  try {
+    const r = await fetch('/api/' + path, opt);
+    const j = await answer(r);
+    if (!r.ok || j.error) throw new Error(j.error || r.statusText);
+    if (!quiet) wake();
+    return j;
+  } finally { if (!quiet) UNDO.inflight--; }
 }
 const QUIET = new Set(['pending', 'sync/status', 'job', 'device/status']);     // asked all the time: nothing to redraw
 // JSON, or JSON plus the raw bytes of its big arrays (server.py: _pack)
 async function answer(r) {
-  if (r.headers.get('Content-Type') !== 'application/x-arclayer') return r.json();
-  const buf = await r.arrayBuffer();
-  const n = new DataView(buf).getUint32(0, true), base = 4 + n;
-  return JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, n)),
-    (k, v) => (v && v.$bin ? new Uint8Array(buf, base + v.$bin[0], v.$bin[1]) : v));
+  let j;
+  if (r.headers.get('Content-Type') !== 'application/x-arclayer') j = await r.json();
+  else {
+    const buf = await r.arrayBuffer();
+    const n = new DataView(buf).getUint32(0, true), base = 4 + n;
+    j = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, n)),
+      (k, v) => (v && v.$bin ? new Uint8Array(buf, base + v.$bin[0], v.$bin[1]) : v));
+  }
+  if (j && typeof j.ver === 'number') {          // the app's plate version (for undo)
+    S.srvVer = j.ver;
+    if (j.fresh) { UNDO.stack = []; UNDO.cur = null; }
+  }
+  return j;
 }
 async function upload(path, file, headers = {}) {
-  const r = await fetch('/api/' + path, { method: 'POST', headers: { 'X-Filename': encodeURIComponent(file.name), ...headers }, body: file });
-  const j = await answer(r);
-  if (!r.ok || j.error) throw new Error(j.error || r.statusText);
-  return j;
+  UNDO.inflight++;
+  try {
+    const r = await fetch('/api/' + path, { method: 'POST', headers: { 'X-Filename': encodeURIComponent(file.name), ...headers }, body: file });
+    const j = await answer(r);
+    if (!r.ok || j.error) throw new Error(j.error || r.statusText);
+    return j;
+  } finally { UNDO.inflight--; }
 }
 let toastTimer;
 function toast(msg, err = false) {
@@ -820,14 +837,29 @@ function setModel(info) {
   renderObjects();
   updateModel();
 }
-let modelOut = false;
+let outParts = new Set();               // parts (objects) outside the printable area: only those turn red
+function partOut(m) {
+  const p = S.work.printer, b = new THREE.Box3().setFromObject(m), e = 0.01;
+  return b.min.x < -e || b.min.y < -e || b.max.x > +p.bed_x + e || b.max.y > +p.bed_y + e || b.max.z > +p.max_z + e;
+}
+// work out which objects are outside; true when that changed
+function updateOut() {
+  const o = new Set(modelMesh ? modelMesh.children.filter(partOut).map((m) => m.userData.part) : []);
+  const changed = o.size !== outParts.size || [...o].some((k) => !outParts.has(k));
+  outParts = o;
+  return changed;
+}
+// red: outside the plate · teal: selected · brighter while picked up (orange when it's outside)
 function updateModelColors() {
   if (!modelMesh) return;
+  const held = DR.on && DR.moved;
   for (const m of modelMesh.children) {
-    const k = m.userData.part;
+    const k = m.userData.part, out = outParts.has(k), sel = k === S.selPart;
+    const hold = held && (DR.obj ? sel : true);
     m.material.color.set(slotColor(S.partTools[k] ?? 0));
-    m.material.emissive.set(modelOut ? 0x661111 : (k === S.selPart ? 0x1f4d47 : 0x000000));
+    m.material.emissive.set(hold ? (out ? 0xb35a00 : 0x2f8a7c) : out ? (sel ? 0x8a4a00 : 0x661111) : sel ? 0x1f4d47 : 0x000000);
   }
+  wake();
 }
 function setPartTool(k, tool) {
   if (tool >= S.slots.length) return toast(`There is no filament ${tool + 1}: add it with ＋ in the Filament card`, true);
@@ -849,7 +881,8 @@ function renderObjects() {
     const sel = el('select', { title: 'Filament for this part', onclick: (e) => e.stopPropagation(),
       onchange: (e) => setPartTool(k, +e.target.value) });
     S.slots.forEach((sl, i) => sel.append(el('option', { value: i, selected: i === S.partTools[k] }, `${i + 1} · ${sl.preset}`)));
-    box.append(el('div', { class: 'part' + (k === S.selPart ? ' sel' : ''), onclick: () => selectPart(k === S.selPart ? -1 : k) },
+    box.append(el('div', { class: 'part' + (k === S.selPart ? ' sel' : '') + (outParts.has(k) ? ' out' : ''),
+      title: outParts.has(k) ? 'Outside the printable area: drag it back onto the plate' : '', onclick: () => selectPart(k === S.selPart ? -1 : k) },
       swatchEl(S.partTools[k] ?? 0), el('span', { class: 'n', title: `${p.faces.toLocaleString()} triangles` }, p.name), sel));
   });
   box.append(el('label', { class: 'droprow', title: 'On: every object drops onto the plate when you add, move or turn it. ' +
@@ -880,9 +913,10 @@ function updateModel() {
   box.setFromObject(modelMesh);
   const size = box.getSize(new THREE.Vector3());
   const p = S.work.printer;
-  const out = box.min.x < 0 || box.min.y < 0 || box.max.x > +p.bed_x || box.max.y > +p.bed_y || size.z > +p.max_z;
-  modelOut = out;
+  const outChanged = updateOut();
+  const out = outParts.size > 0;
   updateModelColors();
+  if (outChanged) renderObjects();
   // cone axis
   const w = S.work.process;
   const ax = w.auto_center ? (box.min.x + box.max.x) / 2 : +w.cone_cx;
@@ -893,7 +927,9 @@ function updateModel() {
   info.textContent = `${S.model.name}   ${size.x.toFixed(1)} × ${size.y.toFixed(1)} × ${size.z.toFixed(1)} mm   ${S.model.faces.toLocaleString()} triangles` +
     (S.parts.length > 1 ? `   ${S.parts.length} parts` : '') +
     (S.calib ? '\nCalibration print: flat layers' : `\n${w.mode} layers, ${(+w.cone_angle).toFixed(1)}° around (${ax.toFixed(1)}, ${ay.toFixed(1)})`) +
-    (out ? '\nThe model is outside the printable area' : '');
+    (!out ? '' : S.parts.length > 1 && outParts.size < S.parts.length
+      ? `\n${outParts.size === 1 ? `“${S.parts[[...outParts][0]]?.name}” is` : `${outParts.size} objects are`} outside the printable area (shown red)`
+      : '\nThe model is outside the printable area');
 }
 function syncPlacementInputs() {
   $('#obj-x').value = S.placement.x; $('#obj-y').value = S.placement.y;
@@ -1830,6 +1866,7 @@ function addToolChange(anchor) {
 }
 function markStale() {
   touch();
+  undoRecord();
   if (!S.sliced) return;
   S.sliced = false;
   $('#btn-print').disabled = true; $('#btn-export').disabled = true; $('#btn-queue').disabled = !(S.queue || []).length;
@@ -2342,7 +2379,9 @@ function previewObj(W) {
   m.matrixAutoUpdate = false;
   m.matrix.copy(M.clone().invert().multiply(W).multiply(M));
   m.matrixWorldNeedsUpdate = true;
-  wake();
+  m.updateMatrixWorld(true);
+  updateOut();                              // it turns red / back as it crosses the plate edge
+  updateModelColors();
 }
 // send the change to the app: the object's own shape changes, the others stay where they are
 let objBusy = false;
@@ -2403,7 +2442,7 @@ async function autoOrient() {
       const a = r.A;
       rotateWorld(new THREE.Matrix4().set(a[0], a[1], a[2], 0, a[3], a[4], a[5], 0, a[6], a[7], a[8], 0, 0, 0, 0, 1));
       S.dirty = true; changed(); reportState();
-      return toast('Auto oriented: less overhang, more of it on the plate. Rotate → Reset rotation turns it back');
+      return toast('Auto oriented: less overhang, more of it on the plate. Ctrl+Z turns it back');
     }
     applyParts(r);
     toast((one ? `Auto oriented ${objName()}` : `Auto oriented ${r.turned} object${r.turned === 1 ? '' : 's'}`) + (r.note || ''));
@@ -2657,7 +2696,7 @@ function renderToolPanel() {
   const ax = (a) => el('span', { class: 'ax ' + a }, a.toUpperCase());
   const scope = () => P.append(el('div', { class: 'note' }, one
     ? 'Only the selected object changes. Click an empty spot on the plate to work on the whole plate.'
-    : (S.parts.length > 1 && !S.calib ? 'The whole plate changes. Click an object to change only that one.' : '')));
+    : (S.parts.length > 1 && !S.calib ? (T.tool === 'layflat' ? 'Only the object you click turns.' : 'The whole plate changes. Click an object to change only that one.') : '')));
   if (one && T.tool === 'move') {
     const b = objBox(), c = b.getCenter(new THREE.Vector3());
     for (const a of ['x', 'y']) P.append(el('div', { class: 'grow two' }, ax(a), field(a, num(c[a]), 1, (v) => {
@@ -2791,7 +2830,12 @@ renderer.domElement.addEventListener('pointerup', (e) => {
   }
   if (T.tool === 'layflat' && flatDown && Math.hypot(e.clientX - flatDown[0], e.clientY - flatDown[1]) < 4) {
     const hit = hitModel(e);
-    if (hit) { layOnFace(partFace(hit)); T.hover = -1; drawFlatHighlight(null); }
+    if (hit) {
+      // several objects: only the clicked one turns (select it first), never the whole plate
+      const k = hit.object.userData.part;
+      if (S.parts.length > 1 && !S.calib && k !== S.selPart) selectPart(k);
+      layOnFace(partFace(hit)); T.hover = -1; drawFlatHighlight(null);
+    }
   }
 });
 window.addEventListener('keydown', (e) => {
@@ -2808,9 +2852,61 @@ window.addEventListener('keydown', (e) => {
 $$('#gizmo-bar button').forEach((b) => { b.onclick = () => setTool(b.dataset.tool); });
 $('#btn-orient').onclick = autoOrient;
 
+// ------------------------------------------------------------------ undo (Ctrl+Z)
+// Each settled change of the plate (placement, objects, their filaments, colour changes) is one step. The objects'
+// shapes live in the app: a step keeps the app's plate version, and the app gives back the objects of that version.
+function undoState() {
+  if (!S.model || S.calib) return null;
+  return { ver: S.srvVer, placement: JSON.parse(JSON.stringify(S.placement)), tools: S.partTools.slice(),
+    changes: JSON.parse(JSON.stringify(S.toolChanges)) };
+}
+// called on every change (markStale); waits until the change is over (drags, the app's answers), then keeps it
+function undoRecord() {
+  if (UNDO.busy) return;
+  clearTimeout(UNDO.timer);
+  UNDO.timer = setTimeout(undoSettle, 250);
+}
+function undoSettle() {
+  if (UNDO.busy) return;
+  if (UNDO.inflight > 0 || DR.on || tc.dragging || objBusy) { UNDO.timer = setTimeout(undoSettle, 250); return; }
+  const u = undoState();
+  if (!u) { UNDO.stack = []; UNDO.cur = null; return; }
+  if (UNDO.cur && JSON.stringify(UNDO.cur) !== JSON.stringify(u)) {
+    UNDO.stack.push(UNDO.cur);
+    if (UNDO.stack.length > 60) UNDO.stack.shift();
+  }
+  UNDO.cur = u;
+}
+async function undo() {
+  if (UNDO.busy || !S.model || S.calib || objBusy || DR.on || tc.dragging) return;
+  clearTimeout(UNDO.timer); undoSettle();
+  const u = UNDO.stack.pop();
+  if (!u) return toast('Nothing to undo');
+  UNDO.busy = true;
+  try {
+    if (u.ver !== S.srvVer) {
+      const info = await api('model/undo', { ver: u.ver });
+      const paint = S.paint, sel = S.selPart, tool = T.tool;
+      setModel({ ...S.model, ...info });
+      if (paint && paint.length === info.faces) { S.paint = paint; }
+      if (sel < S.parts.length) S.selPart = sel;
+      if (tool) setTool(tool);
+    }
+    S.placement = u.placement; S.partTools = u.tools; S.toolChanges = u.changes;
+    syncPlacementInputs(); updateModel(); updateModelColors(); renderObjects(); placePivot();
+    if (T.faces) drawPaint();
+    if (T.tool) renderToolPanel();
+    S.dirty = true; markStale(); reportState();
+    UNDO.cur = undoState();
+    toast(UNDO.stack.length ? 'Undone (Ctrl+Z again goes further back)' : 'Undone');
+  } catch (e) {
+    UNDO.stack = []; UNDO.cur = undoState(); toast(e.message, true);
+  } finally { UNDO.busy = false; clearTimeout(UNDO.timer); }
+}
+
 // drag an object on the plate to move it, no tool needed: one of several moves on its own, a single model moves
 // the plate. A click without moving still selects; dragging beside the model still turns the view.
-const DR = { on: false };
+// (DR: declared with the model colours, which read it)
 function planeHit(e, plane) {
   const r = renderer.domElement.getBoundingClientRect();
   const ray = new THREE.Raycaster();
@@ -2835,6 +2931,7 @@ renderer.domElement.addEventListener('pointermove', (e) => {
     DR.moved = true;
     renderer.domElement.setPointerCapture(e.pointerId);
     renderer.domElement.style.cursor = 'grabbing';
+    updateModelColors();                     // picked up: brighter
   }
   const p = planeHit(e, DR.plane);
   if (!p) return;
@@ -2850,6 +2947,7 @@ function endDrag() {
   DR.on = false;
   controls.enabled = true;
   renderer.domElement.style.cursor = '';
+  if (DR.moved) updateModelColors();         // put down
   if (!DR.moved || !DR.d) return;
   if (DR.obj) commitObj(ID3, DR.d);
   else { S.dirty = true; markStale(); reportState(); }
@@ -2944,7 +3042,7 @@ function wire() {
     const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '') || window.getSelection()?.toString();
     const act = { n: newProject, o: () => openDialog('project'), s: () => saveProject(e.shiftKey), i: () => $('#btn-import').click(),
       g: () => exportKind(plateKind()),
-      ...(typing || S.view !== 'prepare' ? {} : { c: copyParts, v: () => duplicate(false) }) }[k];
+      ...(typing || S.view !== 'prepare' ? {} : { c: copyParts, v: () => duplicate(false), z: e.shiftKey ? null : undo }) }[k];
     if (act) { e.preventDefault(); act(); }
   });
   window.addEventListener('beforeunload', (e) => { if (!S.hasWindow && S.dirty && S.model) { e.preventDefault(); e.returnValue = ''; } });

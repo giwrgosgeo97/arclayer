@@ -109,6 +109,8 @@ class State:
         self.parts = []              # separate parts (for colours), same coordinates as mesh
         self.calib = None            # nonplanar.calibration.Calib when a calibration print is loaded
         self.last_shift = np.zeros(3)   # how far _use_parts moved the model to centre it (model coordinates)
+        self.ver = 0                 # plate version: goes up with every change to the objects (Ctrl+Z goes back by version)
+        self.hist = []               # (version, parts, last_shift, path, name): the plate before each change
         self.job = {"state": "idle", "progress": 0, "text": "", "log": [], "error": None}
         self.result = None           # {"gcode", "preview_json", "stats", "collision", "template"}
         self.printer = BambuPrinter()        # the printer the Device tab shows and sends to
@@ -125,6 +127,50 @@ class State:
 
 
 S = State()
+
+
+# ------------------------------------------------------------------ undo (Ctrl+Z)
+UNDO_MAX = 30
+UNDO_EPS = {"model/duplicate", "model/remove-part", "model/transform-part", "model/auto-orient", "model/drop", "model/arrange"}
+NEW_EPS = {"model/refine", "calibration/create"}      # a new model on the plate: undo starts again
+
+
+def _undo_snap():
+    """Keep the objects as they are now, before a change. The vertices are copied (changes move them);
+    the faces never change in place, so they are shared."""
+    if S.mesh is None or S.calib is not None:
+        return
+    keep = [trimesh.Trimesh(vertices=m.vertices.copy(), faces=m.faces, process=False, metadata=dict(m.metadata)) for m in S.parts]
+    S.hist = [h for h in S.hist if h[0] < S.ver][-(UNDO_MAX - 1):]
+    S.hist.append((S.ver, keep, S.last_shift.copy(), S.model_path, S.model_name))
+    S.ver += 1
+
+
+def _undo_reset():
+    S.hist = []
+    S.ver += 1
+    S.undo_fresh = True          # the page forgets its undo steps too
+
+
+def undo_restore(req):
+    """Put the objects back as they were at plate version req["ver"]."""
+    v = int(req.get("ver", -1))
+    h = next((h for h in S.hist if h[0] == v), None)
+    if h is None:
+        raise ValueError("Nothing more to undo")
+    _, keep, shift, path, name = h
+    S.hist = [x for x in S.hist if x[0] < v]
+    parts = [trimesh.Trimesh(vertices=m.vertices.copy(), faces=m.faces, process=False, metadata=dict(m.metadata)) for m in keep]
+    S.parts, S.model_path, S.model_name, S.result = parts, path, name, None
+    S.mesh = trimesh.util.concatenate(parts) if len(parts) > 1 else parts[0].copy()
+    S.last_shift = np.asarray(shift, float)
+    S.ver = v
+    mesh, base = S.mesh, os.path.splitext(name or "model")[0]
+    return {"name": name, "file": os.path.basename(path) if path else name, "faces": int(len(mesh.faces)),
+            "size": mesh.extents.round(2).tolist(), "ver": S.ver,
+            "parts": [{"name": base if len(parts) == 1 else (m.metadata.get("name") or f"Part {k + 1}"),
+                       "faces": int(len(m.faces)), "tris": m.triangles.astype(np.float32).reshape(-1, 3)}
+                      for k, m in enumerate(parts)]}
 
 
 # ------------------------------------------------------------------ actions
@@ -1569,7 +1615,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         url = urllib.parse.urlparse(self.path)
         try:
-            self._send(200, self.api_post(url.path[5:]))
+            ep = url.path[5:]
+            add = ep == "model" and self.headers.get("X-Add") == "1"
+            if ep in UNDO_EPS or add:
+                _undo_snap()
+            r = self.api_post(ep)
+            if isinstance(r, dict) and (ep in UNDO_EPS or ep in NEW_EPS or ep in ("model", "open-path", "open")):
+                if ep in NEW_EPS or (ep == "model" and not add) or (ep == "open" and "parts" in r):
+                    _undo_reset()
+                r["ver"] = S.ver
+                if getattr(S, "undo_fresh", False):
+                    r["fresh"], S.undo_fresh = True, False
+            self._send(200, r)
         except Exception as e:
             traceback.print_exc()
             self._send(400, {"error": str(e)})
@@ -1697,12 +1754,17 @@ class Handler(BaseHTTPRequestHandler):
                                               file_types=MODEL_TYPES)
                 return {"paths": list(r or [])}
             return open_dialog(req.get("kind", "project"))
+        if ep == "model/undo":
+            return undo_restore(req)
         if ep == "open-path":
             if req.get("add"):
+                _undo_snap()
                 info = add_model(os.path.basename(req["path"]), path=req["path"], placement=req.get("placement"))
                 _add_recent(req["path"])
                 return info
-            return open_path(req["path"], as_project=not req.get("geometry_only"))
+            info = open_path(req["path"], as_project=not req.get("geometry_only"))
+            _undo_reset()
+            return info
         if ep == "open-request":               # a second start of the app with a file
             with S.lock:
                 S.pending.append(req["path"])

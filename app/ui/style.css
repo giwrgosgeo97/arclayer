@@ -190,6 +190,8 @@ body.view-device #canvas-wrap { display: none; }
 .objects h4 { margin: 2px 0 4px; font-size: 12px; color: var(--muted); font-weight: 600; }
 .objects .part { display: flex; align-items: center; gap: 8px; padding: 3px 4px; border-radius: 5px; cursor: pointer; }
 .objects .part.sel { background: rgba(0,169,143,.15); }
+.objects .part.out span.n { color: #ff6b5e; }
+.objects .part.out span.n::after { content: " · outside"; font-size: 11px; opacity: .8; }
 .objects .part span.n { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .objects .part select { width: 104px; padding: 2px 4px; }
 .objects .hint2 { font-size: 11px; color: var(--muted); }

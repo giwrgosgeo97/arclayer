@@ -239,7 +239,7 @@ export const HELP = [
       (File → Open export folder).` },
   { id: 'shortcuts', t: 'Keyboard shortcuts',
     q: 'keyboard shortcuts keys hotkeys ctrl',
-    a: `Ctrl+N new · Ctrl+O open · Ctrl+S save (Ctrl+Shift+S save as) · Ctrl+I import · Ctrl+G export the sliced file.` },
+    a: `Ctrl+N new · Ctrl+O open · Ctrl+S save (Ctrl+Shift+S save as) · Ctrl+I import · Ctrl+G export the sliced file · Ctrl+Z undo (moving, turning, sizing, adding and removing objects, filaments).` },
   { id: 'blank', t: 'The 3D view is blank / white',
     q: 'blank white black empty 3d view nothing shows plate gone disappeared',
     a: `The graphics card dropped the 3D view (screen off, PC locked). ArcLayer brings it back by itself when you go to
